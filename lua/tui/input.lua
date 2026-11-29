@@ -81,6 +81,17 @@ function M.new()
     return setmetatable({ buf = "" }, M)
 end
 
+-- 孤立 ESC 的兜底：parse_escape 遇到「只有一个 0x1b、后面还没字节」会 break 等着，
+-- 而遥控器「返回」恰恰就是一个孤立的 ESC，等不来下一位就永远不派发事件。
+-- 调用方在空闲超时（几十毫秒没有新字节）时调它，把挂着的 ESC 当一次按键吐出来。
+function M:flush()
+    if self.buf == "\27" then
+        self.buf = ""
+        return { { key = "escape" } }
+    end
+    return nil
+end
+
 function M:feed(s)
     if s and s ~= "" then self.buf = self.buf .. s end
     local events = {}

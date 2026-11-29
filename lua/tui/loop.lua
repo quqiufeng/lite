@@ -103,6 +103,8 @@ function M.run(ctx, agent, memory, opts)
     local co, active_req
     local queue = {}
     local last_escape = 0
+    local esc_quit = (os.getenv("LITE_ESC_QUIT") == "1")
+    local esc_wait = 0
     local diff_view
     local diff_auto = false      -- 当前 diff_view 是自动弹的，下一步就收
     local open_diff              -- 定义在下面，tool_result 钩子要先引用
@@ -834,6 +836,10 @@ function M.run(ctx, agent, memory, opts)
                     transcript:add("info", "再按一次 Esc 终止当前回复")
                     if draw then draw() end
                 end
+            elseif esc_quit then
+                -- LITE_ESC_QUIT=1：电视端在 VT 上裸跑时没有 Ctrl+D 可敲，把遥控「返回」
+                -- （ESC）当退出键。只在空闲 + 输入框为空时生效，挑候选/清输入都不误退。
+                if composer:is_empty() and active_proc == nil then quitting = true end
             end
             return
         end
@@ -1006,6 +1012,18 @@ function M.run(ctx, agent, memory, opts)
             if s then
                 for _, ev in ipairs(input:feed(s)) do handle(ev) end
             end
+        end
+        -- 孤立 ESC 超时（约 60ms 没等到后续字节）就当作一次「返回」按键派发，
+        -- 否则遥控器只发一个 ESC 时 parser 会一直挂着，按键石沉大海。
+        if input.buf == "\27" then
+            esc_wait = esc_wait + 1
+            if esc_wait >= 4 then
+                esc_wait = 0
+                local evs = input:flush()
+                if evs then for _, ev in ipairs(evs) do handle(ev) end end
+            end
+        else
+            esc_wait = 0
         end
 
         if active_req and multi then
