@@ -6,6 +6,12 @@
 >
 > **语音闭环（语音转文本 + 文本转语音）请直接看 §13**，那是 ASR/TTS 双常驻进程的合订本，
 > 含协议、编译、systemd unit、验收命令与全部坑点。
+>
+> **源码已回迁仓库（2026-11-29）**：本文提到的 `asrd/asrctl/rms/onlinetest/ttsd/ocr_simple/ocrd`
+> 的 C 源在 `helper/{asrsrc,ttssrc,ocrsrc}/`，`ttscli.py` 在 `helper/ttssrc/`，两个 unit 在
+> `helper/units/`（已改成 `%h` 相对 `$HOME`），模型下载脚本在 `helper/scripts/`，
+> 一键编译 `./helper/build.sh`（产物落 `$LITE_HOME/bin`）。因此下文出现的 `/root/...` 路径
+> 请按 `$HOME`/`$LITE_HOME` 理解；**不要**再从盒子上拷源码，仓库是唯一真源。
 
 ---
 

@@ -262,6 +262,31 @@ LITE_ORT_PREFER=cpu ./tools/ort_link.sh copy
 ./tools/lua.sh -e 'local v=require("core.voice"); print(v.available())'
 ```
 
+### 语音 / OCR 常驻服务（sherpa-onnx 后端）
+
+盒子上的语音与 OCR 走**常驻进程 + unix socket**，模型只加载一次（Matcha TTS 首次加载 18s，
+每次重载无法接受）。源码全在仓库，二进制不进仓库：
+
+```bash
+./helper/build.sh                    # 全部：asrd asrctl lite-rms ttsd libocr_simple ocrd
+./helper/build.sh asrd ttsd          # 挑组件
+BIN=/tmp/b LIB=/tmp/l ./helper/build.sh asrctl   # 编到别处试
+sudo cp helper/units/*.service /etc/systemd/system/ && sudo systemctl enable --now asrd ttsd ocrd
+```
+
+| 组件 | 产物 | 链路 |
+|---|---|---|
+| `asrd` + `asrctl` | `$LITE_HOME/bin/{asrd,asrctl}` | sherpa-onnx SenseVoice（离线）+ zipformer（流式）；`ASR_SOCK` 默认 `/run/asrd.sock` |
+| `ttsd` | `$LITE_HOME/bin/ttsd` | Matcha zh-baker；客户端 `helper/ttssrc/ttscli.py`，`TTSD_SOCK` 默认 `/run/ttsd.sock` |
+| `lite-rms` | `$LITE_HOME/bin/lite-rms` | 每帧算 RMS，VAD 门限用（纯 libc，越小越好） |
+| `ocrd` + `libocr_simple.so` | `$LITE_HOME/bin/ocrd`、`lib/libocr_simple.so` | PP-OCRv4 + ORT；`lua/ffi/ocr.lua` 走 `/run/ocrd.sock`（`LITE_OCR_SOCK` 可改） |
+
+- 路径一律从 `$HOME`/`$LITE_HOME` 推（`helper/lib/paths.lua`），unit 里用 `%h`，**没有 `/root` 硬编码**。
+- 依赖：`$LITE_HOME/lib/sherpa`（sherpa-onnx 运行库）、ORT **1.29**（apt 的 1.21 在 dlopen 阶段 SIGILL）。
+- 模型下载：`helper/scripts/matcha_get.sh`、`melo_get.sh`（`LITE_MODELS` 可改根目录）。
+- 踩过的坑：`build.sh` 一律先编到 `/tmp/*.new` 再 `mv`（`cc -o 目标` 会先删旧二进制，链接失败就没得救）；
+  `ocrd` 必须把 `ocr_simple.c` 一起编（否则 `undefined reference to ocr_simple_create`）。
+
 **构建期**：gcc / cmake / pkg-config / OpenMP、`libpng` `libjpeg` `libwebp` 开发包。
 
 ### 交叉编译（x86 → arm64/armv7）
