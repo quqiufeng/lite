@@ -63,7 +63,8 @@ _needed_of() {
 
 
 rm -rf "$DIST"
-mkdir -p "$DIST/lua" "$DIST/tools" "$DIST/third_party" "$DIST/build" "$DIST/lib" "$DIST/helper" "$DIST/models"
+mkdir -p "$DIST/lua" "$DIST/tools" "$DIST/third_party" "$DIST/build" "$DIST/lib" \
+         "$DIST/bin" "$DIST/helper" "$DIST/models"
 
 cp -r "$ROOT/lua/." "$DIST/lua/"
 if [ -d "$ROOT/helper" ]; then
@@ -110,20 +111,26 @@ prune_stale_helper_so "$DIST/helper"
 prune_foreign_helper_so() {
     local dir="$1" f base m n=0
     [ -d "$dir" ] || return 0
-    for f in "$dir"/*.so; do
+    # 必须连 *.so.<ver> 一起扫：libonnxruntime.so.1（25MB，宿主 x86）不长成 *.so，
+    # 只扫 *.so 会让它活下来，包体瞬间胖 25MB 且目标机加载必炸。
+    for f in "$dir"/*.so "$dir"/*.so.*; do
         [ -e "$f" ] || continue
         m="$(_elf_machine "$f" || true)"
         [ "$m" = "$WANT_MACHINE" ] && continue
         base="$(basename "$f")"
         rm -f "$f"
         n=$((n + 1))
-        # 清单点名这份 .so 的插件一并退化成「只有 lua 逻辑」，别留悬空引用
-        rm -f "$dir/$(basename "${base%.so}" | sed 's/-[0-9].*$//').json"
+        # 清单点名这份 .so 的插件一并退化成「只有 lua 逻辑」，别留悬空引用。
+        # 只有插件那份 <name>-<ts>.so 配 json；lib*.so.<ver> 这种没有。
+        case "$base" in
+            *.so) rm -f "$dir/$(basename "${base%.so}" | sed 's/-[0-9].*$//').json" ;;
+        esac
     done
     [ "$n" -gt 0 ] && echo "package: ${dir#$DIST/}/ 剪掉 $n 个非目标架构 .so（e_machine≠$WANT_MACHINE）"
     return 0
 }
 [ "$CROSS_PKG" = 1 ] && prune_foreign_helper_so "$DIST/helper"
+
 cp "$ROOT/AGENTS.md" "$ROOT/design.md" "$ROOT/trace.md" "$DIST/"
 if [ -f "$BUILD_DIR/liblite_cache.so" ]; then
     cp "$BUILD_DIR/liblite_cache.so" "$DIST/build/"
@@ -197,6 +204,81 @@ fi
 # 存的宿主二进制，交叉包里它们加载必炸（ffi.load: invalid ELF header）。OCR 本就是
 # 可选能力（默认连 ORT 都不带），非目标架构的直接剪掉。
 [ "$CROSS_PKG" = 1 ] && prune_foreign_helper_so "$DIST/lib"
+
+# ---------------- 语音 / OCR 常驻二进制（dist/bin） ----------------
+# helper/{asrsrc,ttssrc,ocrsrc} 是 asrd / asrctl / lite-rms / ttsd / ocrd 与
+# libocr_simple.so 的**源码**。它们不是进程内插件（那些走 `native build` 落
+# helper/*.so），而是 systemd 拉起的独立守护，装到 <app>/bin 后由
+# helper/{asr,tts}.lua 与 helper/units/*.service 按名调用。
+#
+# 早先这里根本不建 bin/：源码迁进来了、安装版一个二进制都没有，只能回旧装目录拷
+# —— 那不叫发布。这里就地用（交叉）工具链编；运行库缺了就明确报错，不静默产出
+# 「看起来有语音、装完什么都没有」的包。
+#
+# 位置必须在 prune_foreign_helper_so "$DIST/lib" **之后**：上面 third_party/ocr/lib
+# 那段会拿宿主 x86 的 libocr_simple.so 覆盖同名文件，再被 prune 剪掉；先编后拷就白编。
+#
+# 运行库来源：sherpa-onnx C API + onnxruntime（aarch64）。第三方预编译二进制，不进
+# git（.gitignore 挡 *.so）。交叉打包时放 $LITE_SYSROOT/opt/voice/lib，或 LITE_VOICE_LIB=<dir>。
+VOICE_LIB_DIR="${LITE_VOICE_LIB:-${LITE_SYSROOT:+$LITE_SYSROOT/opt/voice/lib}}"
+VOICE_ORT_INC="${LITE_ORT_INC:-${LITE_SYSROOT:+$LITE_SYSROOT/usr/include/onnxruntime}}"
+_voice_cc() {
+    case "$WANT_MACHINE" in
+        183) echo aarch64-linux-gnu-gcc ;;
+        40)  echo arm-linux-gnueabihf-gcc ;;
+        3)   echo i686-linux-gnu-gcc ;;
+        *)   echo cc ;;
+    esac
+}
+if [ -f "$ROOT/helper/asrsrc/asrd.c" ] && [ -f "$ROOT/helper/ocrsrc/ocrd.c" ]; then
+    _vcc="$(_voice_cc)"
+    if ! command -v "$_vcc" >/dev/null 2>&1; then
+        echo "package: [WARN] 没有 $_vcc，跳过语音/OCR 二进制（dist 里不会有 bin/）" >&2
+        echo "         装工具链：sudo apt install gcc-aarch64-linux-gnu" >&2
+    else
+        _vlibs=""
+        if [ -n "$VOICE_LIB_DIR" ] && ls "$VOICE_LIB_DIR"/libsherpa-onnx-c-api.so >/dev/null 2>&1 \
+           && ls "$VOICE_LIB_DIR"/libonnxruntime.so* >/dev/null 2>&1; then
+            _vlibs=1
+        fi
+        _vtargets="asrctl lite-rms"
+        if [ -n "$_vlibs" ]; then
+            _vtargets="$_vtargets asrd ttsd"
+            [ -d "$VOICE_ORT_INC" ] && _vtargets="$_vtargets ocrd libocr_simple"
+        else
+            echo "package: [WARN] 缺 sherpa-onnx/onnxruntime 运行库（找的是 ${VOICE_LIB_DIR:-<未设>}）" >&2
+            echo "         只编 asrctl/lite-rms，asrd/ttsd/ocrd 不进包；要全编就：" >&2
+            echo "         LITE_VOICE_LIB=/path/to/lib LITE_ORT_INC=/path/to/onnxruntime/include ./tools/package.sh" >&2
+        fi
+        echo "package: 编语音/OCR 二进制（$_vcc → ${DIST#$ROOT/}/bin）：$_vtargets"
+        if CC="$_vcc" BIN="$DIST/bin" LIB="$DIST/lib" \
+           SHERPA_LIB="${VOICE_LIB_DIR:-}" ORT_LIB="${VOICE_LIB_DIR:-}" \
+           ORT_INC="${VOICE_ORT_INC:-/usr/include/onnxruntime}" \
+           "$ROOT/helper/build.sh" $_vtargets; then
+            # 运行库随包：目标机没装 sherpa/ORT 也能直接起。rpath 是 $ORIGIN/../lib/sherpa
+            # （见 helper/build.sh）。
+            if [ -n "$_vlibs" ]; then
+                mkdir -p "$DIST/lib/sherpa"
+                cp -f "$VOICE_LIB_DIR"/libsherpa-onnx-*.so "$DIST/lib/sherpa/" 2>/dev/null || true
+                # ORT 默认不随包（34MB）——但要清楚代价：三个守护都 NEEDED
+                # libonnxruntime.so，而安装是 rm -rf 重铺 <app>，手工摆在 <app>/lib 的那份
+                # 会被删干净（2026-11-29 实测：装完 asrd/ttsd/ocrd 全起不来）。所以要一次性
+                # 自足就用 LITE_DIST_WITH_ORT=1 打一个胖包；平时让目标机自备（/usr/lib 或
+                # <app>/lib）。选 1 时下面的体积闸门对这份文件放行。
+                if [ "${LITE_DIST_WITH_ORT:-0}" = "1" ]; then
+                    cp -f "$VOICE_LIB_DIR"/libonnxruntime.so* "$DIST/lib/sherpa/" 2>/dev/null || true
+                    echo "package: 带上 libonnxruntime（$(du -h "$DIST"/lib/sherpa/libonnxruntime.so* | tail -1 | cut -f1)）"
+                else
+                    echo "package: 不带 libonnxruntime（34MB）；要自足打包就 LITE_DIST_WITH_ORT=1"
+                fi
+            fi
+        else
+            echo "package: [FAIL] 语音/OCR 二进制编译失败（见上）" >&2
+            exit 1
+        fi
+    fi
+fi
+
 # OCR 模型 14.8MB（det 4.5 + rec 10.3），占解包体积六成。OCR 是可选能力，
 # 默认不随包：目标机需要时把模型目录拷过去，或设 LITE_OCR_MODELS 指向既有副本。
 # 要随包分发：LITE_DIST_WITH_OCR=1 ./tools/package.sh
@@ -342,7 +424,11 @@ fi
 # 自检：tar -h 会解引用软链，万一混进系统库，包会瞬间膨胀。
 # 这里给一个大文件闸门，超了就报错而不是静默产出胖包。
 DIST_MAX_FILE_MB="${LITE_DIST_MAX_FILE_MB:-16}"
-big="$(find "$DIST" -type f -size +"${DIST_MAX_FILE_MB}"M -printf '%s %p\n' 2>/dev/null | sort -rn | head -5)"
+# 例外：显式要的 libonnxruntime（LITE_DIST_WITH_ORT=1）是语音/OCR 守护的运行库，
+# 34MB 是它的真实体积，不是「误打包系统库」。
+_ort_exempt=""
+[ "${LITE_DIST_WITH_ORT:-0}" = "1" ] && _ort_exempt=( ! -path "$DIST/lib/sherpa/libonnxruntime.so*" )
+big="$(find "$DIST" -type f -size +"${DIST_MAX_FILE_MB}"M "${_ort_exempt[@]}" -printf '%s %p\n' 2>/dev/null | sort -rn | head -5)"
 if [ -n "$big" ]; then
     echo "package: 以下文件超过 ${DIST_MAX_FILE_MB}MB，疑似误打包系统库：" >&2
     echo "$big" | while read -r sz f; do

@@ -257,6 +257,10 @@ WantedBy=multi-user.target
 
 ## 4. 编写的脚本（lite helper）
 
+> 下面是盒子上当时的散件（`asr.lua` / `tts.lua` / `ocrfix.lua` 三个插件）。**仓库已收敛成单插件
+> `helper/voice.lua`**（`action=asr|tts|list|fix`，实现下沉 `helper/lib/voice_{asr,tts}.lua`），
+> 本节按原样保留作历史对照。
+
 | 文件 | 作用 | 关键点 |
 |---|---|---|
 | `/root/helper/asr.lua` | 语音转文字（whisper.cpp 包装） | 环境变量 `LITE_WHISPER_BIN`（默认 `~/src/whisper.cpp/build/bin/whisper-cli`）、`LITE_WHISPER_MODEL`（默认 `~/models/whisper`）；**有量化回退**：优先 `ggml-<name>-<quant>.bin`；参数 path/model/lang/threads |
@@ -574,7 +578,7 @@ adb devices                                  # 应正常启动 daemon
 | `/root/melo_get.sh` | — | sh | 拉 melo 模型 |
 | `/root/matcha_get.sh` | — | sh | 拉 matcha 模型 |
 | `/root/usbwatch.sh` | — | sh | USB 插拔监视 |
-| `/etc/systemd/system/ocrd.service` | 509B | unit | OCR daemon 服务 |
+| `/etc/systemd/system/ocrd.service` | 见 `helper/units/ocrd.service` | unit | OCR daemon 服务（已回签仓库，`%h` 版） |
 | `/etc/systemd/system/zram-swap.service` | 671B | unit | zram swap（手写，不用 generator） |
 | `/etc/systemd/zram-generator.conf` | — | conf | 存档，generator 未启用 |
 | `/root/helper/ocrsrc/{d,d2,mini,mini2,tmain,inspect,newdb}.c` | 各 <2K | C | **调试残留**（dlopen 探针 / ORT 冒烟 / 符号探针），不参与构建，可删 |
@@ -952,16 +956,18 @@ systemctl is-active asrd ttsd; amixer -c 2 sget PCM | grep 'Front Left:'
 | `<work>/loop.sh` | 3.6K | **运行时生成** | `voice.lua:script()` 用 `string.format` 渲染出来的**收音主循环** | **不要手改**（下次 start 就被覆盖）；改模板去 `voice.lua`。头部变量全是模板占位符，顺序见 §17.5 |
 | `<work>/merge.py` | 1.1K | **运行时生成** | 块模式交界去重（按字符比对，忽略标点/空白，UTF-8 安全） | 同样内嵌在 `voice.lua` 的 heredoc 里；`INCR=0` 时生成但不用 |
 
-### 14.4 systemd unit（4 个，`asrd`/`ttsd` 有仓库副本）
+### 14.4 systemd unit（4 个，前三个有仓库副本）
 
-| unit | 作用 | 关键字段 |
-|---|---|---|
-| `asrd.service` | SenseVoice 守护 | `LD_LIBRARY_PATH=…/lib/sherpa`、`ASR_MODEL`、`ASR_TOKENS`、threads **2**、lang auto、itn 1、`Restart=always`、`Nice=-5`；**1105B**，新增 6 个 `ASR_ONLINE_{ENC,DEC,JOIN,TOKENS,THREADS}`（不配则在线通道 `online_off`，只跑离线）；冷启到可连 ≈**19 s**（离线 11.5 s + 在线 6.8 s） |
-| `ttsd.service` | matcha 守护 | 5 个 `TTSD_*` 路径变量、threads 4、同样自愈 |
-| `ocrd.service` | OCR 守护 | 见 §10.1，509B |
-| `zram-swap.service` | zram swap | 手写，不用 generator |
+| unit | 作用 | 关键字段 | 仓库副本 |
+|---|---|---|---|
+| `asrd.service` | SenseVoice 守护 | `LD_LIBRARY_PATH=…/lib/sherpa`、`ASR_MODEL`、`ASR_TOKENS`、threads **2**、lang auto、itn 1、`Restart=always`、`Nice=-5`；新增 6 个 `ASR_ONLINE_{ENC,DEC,JOIN,TOKENS,THREADS}`（不配则在线通道 `online_off`，只跑离线）；冷启到可连 ≈**19 s**（离线 11.5 s + 在线 6.8 s） | `helper/units/asrd.service` |
+| `ttsd.service` | matcha 守护 | 5 个 `TTSD_*` 路径变量、threads 4、同样自愈 | `helper/units/ttsd.service` |
+| `ocrd.service` | OCR 守护 | **只有 `ExecStart` 一条路**（`ocrd.c` 只读 argv，不认 `Environment=`） | `helper/units/ocrd.service` |
+| `zram-swap.service` | zram swap | 手写，不用 generator（见 §6） | 无（本机专属，配置见 §6.4） |
 
-副本都在 `/root/helper/units/`（`asrd`/`ttsd` 两份），新盒子 `cp` 即用。
+仓库副本**全部改成 `%h` 说明符**（`%h/.local/share/lite/bin/…`、`%h/models/…`），
+不再写死 `/root`，所以 root / 普通用户、121 / 123 都是同一份。
+装法与 scp 流程见 §18（`helper/units/README.md` 是同文的简短版）。
 
 ### 14.5 改动落地的代价（一定要记住）
 
@@ -1067,18 +1073,25 @@ systemctl stop asrd     # → sv-shim 连不上 socket → 旧 whisper 二进制
 
 ### 15.5 新盒子首次部署（顺序别反）
 
+**二进制不要手工拷**——`tools/package.sh` 会调 `helper/build.sh` 交叉编出来再进包，`install.sh` 铺到
+`<app>/bin`；手工 cp 的那份会被下次安装 `rm -rf` 清掉（§13.6 的编译命令只用于排错）。
+
 ```bash
-# ① 先确认二进制与 sherpa 运行时在位（编译命令见 §13.6，-lm 不能漏）
-ls /root/.local/share/lite/bin/{asrd,ttsd} /root/.local/share/lite/lib/sherpa/libonnxruntime.so
+# ① 开发机打包（语音守护 + sherpa 运行库 + 可选 ORT）
+LITE_SYSROOT=~/arm64-sysroot ./build_arm64.sh --package --deploy root@<盒子>
+#   要装完即自足（连 34MB libonnxruntime 一起）：前面加 LITE_DIST_WITH_ORT=1
 
-# ② unit 落位（仓库里就有，别现场手打）
-cp /root/helper/units/{asrd,ttsd}.service /etc/systemd/system/
+# ② 确认二进制与运行时在位（rpath 是 $ORIGIN 相对的，摆对目录就能跑）
+ls ~/.local/share/lite/bin/{asrd,ttsd,ocrd} ~/.local/share/lite/lib/sherpa/
 
-# ③ 重载 + 开机自启 + 立即起
-systemctl daemon-reload && systemctl enable --now asrd ttsd
+# ③ unit 落位（仓库里就有，别现场手打，也别从旧盒子复制）
+cp /root/.local/share/lite/helper/units/{asrd,ttsd,ocrd}.service /etc/systemd/system/
 
-# ④ 等"真就绪"（connect 探针，见 15.2），别用 sleep 5 糊弄
-# ⑤ 各打一发验证（见 15.3）
+# ④ 重载 + 开机自启 + 立即起
+systemctl daemon-reload && systemctl enable --now asrd ttsd ocrd
+
+# ⑤ 等"真就绪"（connect 探针，见 15.2），别用 sleep 5 糊弄
+# ⑥ 各打一发验证（见 15.3）
 ```
 
 先起 `asrd` 再起 `ttsd` 不是硬依赖，但两者都卡在开机 CPU 峰值上，
@@ -1091,7 +1104,8 @@ systemctl daemon-reload && systemctl enable --now asrd ttsd
 | `Connection refused` | 没起 / 还在加载（12.8–18.5 s）/ socket 是残留文件 | `systemctl status` + `journalctl -n 30`，用 connect 探针等 |
 | `active` 但一直连不上 | 模型路径写错，`CreateXxx` 后退出并被 `Restart=always` 反复重启 | 日志找 `failed`，核对 `Environment=` |
 | 连上了但 `read_wave_failed` | 传了相对路径，垫片 `cd` 后找不到 | 垫片必须 `readlink -f`（§13.8 第 2 条） |
-| SIGILL / 段错误 | 两个 onnxruntime 混了 | sherpa 的放 `lib/sherpa/`，OCR 的放 `lib/` |
+| SIGILL / 段错误 | 混进了两版 onnxruntime（apt 的 1.21 vs 1.29） | 只留 `<app>/lib/sherpa/libonnxruntime.so` 一份；`ldd` 看谁先被解到，`/usr/lib` 那份要么升级要么 rpath 压住 |
+| `cannot open shared object file: libonnxruntime.so` | 打包没带 ORT 且目标机也没装 | `LITE_DIST_WITH_ORT=1` 重打，或目标机装 ORT 1.29 |
 | 改了 `tts.lua`/`voice.lua` 没反应 | lite 进程缓存旧模块 | 重启 lite（守护不用动） |
 | C 源码改完没变化 | `cc -o` 先删旧二进制再链接失败 | 编到 `/tmp/x.new` 再 `mv`（§13.8 第 1 条） |
 | 语音只能一个人用 | 只有单麦克风 | 第二个 loop 会 `Device or resource busy` |
@@ -1397,3 +1411,73 @@ systemctl is-active asrd ttsd ocrd
 journalctl -u asrd -n 5 -o cat | grep -E 'online=|listening'
 md5sum /root/helper/asrsrc/c-api.h /root/helper/ttssrc/c-api.h   # 两个哈希必须一致
 ```
+
+
+## 十八、开机自启：unit 必须 scp 到发布机器（2026-11-29 补）
+
+**症状**：盒子装好 lite、`bin/` 里三个 daemon 都在，但断电重启后 `#语音模式` 卡 25 s、
+OCR 报连不上 socket。原因不是代码——是 `/etc/systemd/system/` 里没有 unit，
+守护从来没被拉起过（当时 `systemctl is-active` 是 active，因为那是手工 start 的）。
+
+**关键事实**：`tools/release.sh` / `install.sh` **只写 `$LITE_HOME`，不碰 `/etc/systemd/system`**。
+unit 属于系统层，必须单独一步，且这一步不可省。
+
+### 18.1 五个 unit 分两类，装法不一样
+
+| unit | 谁生成 | 装法 |
+|---|---|---|
+| `asrd.service` | 仓库文件 | `scp helper/units/asrd.service` |
+| `ttsd.service` | 仓库文件 | `scp helper/units/ttsd.service` |
+| `ocrd.service` | 仓库文件 | `scp helper/units/ocrd.service` |
+| `lite-serve.service` | 脚本生成（参数化 host/port/dir） | 盒子上跑 `sudo tools/serve_service.sh install` |
+| `lite-setup.service` | 脚本生成 | 盒子上跑 `sudo tools/setup_service.sh install` |
+
+前三份只吃路径，所以用 `%h` 写家目录就够、能直接 scp；后两份要参数，**别 cp 快照**
+（`tools/units/*.service` 只是 121/123 的实测快照，换端口/换机器要重新生成）。
+两份 README：`helper/units/README.md`（语音/OCR 三份）、`tools/units/README.md`（serve/setup 两份）。
+
+### 18.2 标准流程（开发机 → 盒子）
+
+```bash
+B=root@192.168.1.123                       # 121 同理
+cd /home/quqiufeng/Desktop/lite
+
+# ① 装 lite（新版落 $LITE_HOME，含 bin/ lib/ lua/ tools/ helper/）
+./tools/release.sh && ./tools/build_arm64.sh --package --deploy 123
+
+# ② unit 进系统（★ 这一步漏了，前面白装）
+scp helper/units/{asrd,ttsd,ocrd}.service $B:/etc/systemd/system/
+ssh $B 'systemctl daemon-reload && systemctl enable --now asrd ttsd ocrd'
+
+# ③ 想要 8765 / 8080 也自启，再补脚本那两份
+ssh $B 'cd /root/.local/share/lite && sudo ./tools/serve_service.sh install'
+
+# ④ 验收：is-enabled + wants 软链 + 真就绪（asrd 冷启 ~19 s，别 sleep 5 糊弄）
+ssh $B 'systemctl is-enabled asrd ttsd ocrd
+        ls -l /etc/systemd/system/multi-user.target.wants/{asrd,ttsd,ocrd}.service
+        systemctl is-active asrd ttsd ocrd'
+```
+
+模型不在时 `ocrd` 会被 `ConditionPathExists` 静默跳过，所以第 ④ 步看到 `inactive`
+先查模型，再查日志。
+
+### 18.3 三个坑（都踩过）
+
+1. **`is-active` 不证明自启**：手工 `start` 的也 active。要看 `is-enabled` + wants 软链。
+   121 曾经就是 unit 建了没 enable，等于手动开关，断电后 8765 空着等人 ssh 进去拉。
+2. **换了 `$LITE_HOME` 路径，unit 全失效**：三份都是 `%h/.local/share/lite/...`。
+   手工 `mv lite lite_bak` 再装新版，`%h/.../bin/asrd` 就指到没了的地方，
+   `status` 报 `status=203/EXEC`。要么装回原路径，要么改 unit 再 scp。
+   `ocrd` 最容易漏——它 `ExecStart` 里同时写了二进制和三个模型路径。
+3. **`ocrd` 的 `ConditionPathExists` 会静默跳过**：模型不在时服务不启动也**不报错**，
+   `status` 只显示 condition failed。看到这个先查 `/root/models/ocr/*.onnx` 在不在，
+   别去翻 daemon 日志。
+
+### 18.4 仓库副本与盒子原件的差异（刻意如此）
+
+盒子原件（`/etc/systemd/system/*.service`）是**写死 `/root` 的老版**；
+仓库副本换成 `%h` 后**字节不同**，但语义等价（`root` 的 `%h` 就是 `/root`）。
+所以别拿 `md5sum` 对两边报「不一致」，用 `systemctl show ocrd -p ExecStart` 判生效值。
+
+`zram-swap.service` 不进仓库：它跟具体内存大小绑（1.5G / zstd，见 §6.4），
+新盒子按 §6 生成配置，不是拷文件。

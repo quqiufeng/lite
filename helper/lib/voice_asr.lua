@@ -1,4 +1,4 @@
--- helper/asr.lua — 语音转文字，完全本机（whisper.cpp / CPU），无任何网络调用
+-- helper/lib/voice_asr.lua — 语音转文字，完全本机（whisper.cpp / CPU），无任何网络调用
 --   LITE_ASR_CTX       覆盖自动 audio-ctx（帧，10ms/帧）
 --   LITE_WHISPER_QUANT 量化后缀，默认 q5_1（off/f16 = 全精度）
 --   LITE_ASR_BACKEND   固定 local，无其他取值
@@ -45,13 +45,14 @@ end
 
 local SCHEMA = {
     name = "asr",
-    description = "语音转文字，完全本机 whisper.cpp（CPU），无任何网络调用。"
-        .. "短指令 2-3s 音频约 8-10s 出字；lang=zh/en/auto；model=tiny/base/small/medium。",
+    description = "语音转文字，完全本机、无任何网络调用。有 asrd 常驻（SenseVoice）就先问它（1-2s 出字、中文更准），"
+        .. "没有则退回 whisper.cpp（CPU，8-10s）；lang=zh/en/auto；model=tiny/base/small/medium（仅 whisper 用）。",
     parameters = {
         type = "object",
         properties = {
             path = { type = "string", description = "音频文件路径（wav/mp3/m4a/ogg，任意 ffmpeg/av 能解格式）" },
-            backend = { type = "string", enum = { "local" }, description = "仅 local（完全本机，无网络），保留字段兼容旧调用" },
+            backend = { type = "string", enum = { "auto", "daemon", "local" },
+                description = "auto=有 asrd 常驻就先用 SenseVoice，否则 whisper.cpp；daemon/local 强制其中之一" },
             model = { type = "string", enum = { "tiny", "base", "small", "medium" }, description = "仅本机用，默认 base" },
             lang = { type = "string", description = "语言代码 zh/en/ja…，默认 auto" },
             threads = { type = "number", description = "仅本机用：线程数，默认 4" },
@@ -61,8 +62,51 @@ local SCHEMA = {
     },
 }
 
+-- ---------- 转码（两个后端共用） ----------
+-- whisper.cpp 只吃 16k 单声道 wav；asrd 走 SherpaOnnxReadWave 也吃 wav，所以一次转好两边都能用。
+local function to_wav(path, tag)
+    local wav = tag .. ".wav"
+    run(string.format(
+        "ffmpeg -nostdin -loglevel error -y -i %s -ar 16000 -ac 1 -c:a pcm_s16le %s",
+        shq(path), shq(wav)))
+    if not exists(wav) then return nil, "ffmpeg 转 wav 失败（只认 ffmpeg 能解的格式）" end
+    return wav
+end
+
+local function asrctl_path()
+    local p = os.getenv("ASRCTL")
+    if p and p ~= "" then return p end
+    local d = os.getenv("LITE_HOME")
+    if not d or d == "" then d = home() .. "/.local/share/lite" end
+    return d .. "/bin/asrctl"
+end
+
+-- ---------- asrd 常驻（优先） ----------
+-- 盒子上 SenseVoice 常驻认中文比 whisper 准（whisper 在 A53 上慢且爱出繁体/重复），
+-- 协议见 helper/asrsrc/asrd.c:29：一行 "SA <wav 路径>" → {"ok":1,"text":…}。
+-- 用 asrctl 而非进程内 FFI：arm64fix.md §3 记过 connect() 的 cdef 在 lite 进程里被
+-- core/net.lua 的 sockaddr_in* 原型占住，asrctl 是现成客户端（rpath $ORIGIN 随包发）。
+local function daemon_transcribe(wav)
+    local ctl = asrctl_path()
+    if not exists(ctl) then return nil, "找不到 asrctl（" .. ctl .. "）" end
+    local sock = os.getenv("ASR_SOCK")
+    if not sock or sock == "" then sock = "/run/asrd.sock" end
+    -- 注意：裸路径走**离线** SenseVoice；"SA <path>" 是流式通道的追加帧，会累加到上一条
+    -- 结果上（连发三次文本越滚越长），一次性识别绝不能用 SA。
+    local out = run(string.format("ASR_SOCK=%s %s %s", shq(sock), shq(ctl), shq(wav)))
+    out = (out or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    local text = out:match('"text"%s*:%s*"(.-)"%s*[,}]')
+    if text then
+        -- asrd 回的是 JSON 转义串：只可能带 \" \\ \n，够用
+        text = text:gsub('\\"', '"'):gsub("\\n", " "):gsub("\\\\", "\\")
+        if text ~= "" then return text, "[asrd/SenseVoice]" end
+        return nil, "asrd 识别为空"
+    end
+    return nil, "asrd 无响应（" .. out:sub(1, 120) .. "）"
+end
+
 -- ---------- 本机 ----------
-local function local_transcribe(args)
+local function local_transcribe(args, wav, tag)
     local bin = bin_path()
     if not exists(bin) then
         return nil, "找不到 whisper-cli（" .. bin .. "）— 先编译 ~/src/whisper.cpp，或设 LITE_WHISPER_BIN"
@@ -88,18 +132,7 @@ local function local_transcribe(args)
             else return nil, "模型缺失 " .. fm .. " — 下 ggml-" .. name .. ".bin 放进 " .. dir end
         end
     end
-    local tmpdir = os.getenv("TMPDIR") or "/tmp"
-    local tag = string.format("%s/lite-asr-%d", tmpdir:gsub("/+$", ""), os.time())
-    local wav = tag .. ".wav"
     local out = tag .. ".out"
-
-    -- whisper.cpp 只吃 16k 单声道 wav；其余格式先转
-    run(string.format(
-        "ffmpeg -nostdin -loglevel error -y -i %s -ar 16000 -ac 1 -c:a pcm_s16le %s",
-        shq(args.path), shq(wav)))
-    if not exists(wav) then
-        return nil, "ffmpeg 转 wav 失败（本地后端只认 ffmpeg 能解的格式）"
-    end
 
     local cmd = string.format(
         "%s -m %s -f %s -t %d -otxt -of %s -np",
@@ -141,15 +174,37 @@ local function transcribe(args)
     local path = args.path
     if not path or path == "" then return "asr: 缺少 path" end
     if not exists(path) then return "asr: 文件不存在 " .. path end
-    return local_transcribe(args)
+    local tmpdir = os.getenv("TMPDIR") or "/tmp"
+    local tag = string.format("%s/lite-asr-%d", tmpdir:gsub("/+$", ""), os.time())
+    local wav, werr = to_wav(path, tag)
+    if not wav then return werr end
+    local want = args.backend or os.getenv("LITE_ASR_BACKEND") or "auto"
+    local derr
+    if want ~= "local" then
+        local text, how = daemon_transcribe(wav)
+        if text then
+            os.remove(wav)
+            return text, how
+        end
+        derr = how
+        if want == "daemon" then
+            os.remove(wav)
+            return "asr: asrd 不可用 — " .. tostring(derr)
+        end
+    end
+    local text, how = local_transcribe(args, wav, tag)
+    if text then return text, how end
+    return nil, tostring(how) .. (derr and ("；asrd: " .. tostring(derr)) or "")
 end
 
-return {
-    schema = SCHEMA,
-    run = function(args)
-        args = args or {}
-        local ok, res = pcall(transcribe, args)
-        if not ok then return "asr 失败: " .. tostring(res) end
-        return res
-    end,
-}
+-- 本文件是 helper/lib/ 里的共享实现（不是插件），插件入口统一在 helper/voice.lua。
+local function run_asr(args)
+    args = args or {}
+    local ok, res, how = pcall(transcribe, args)
+    if not ok then return "asr 失败: " .. tostring(res) end
+    if not res then return "asr 失败: " .. tostring(how) end
+    -- 后端标签跟着结果一起回：否则模型会照着 schema 里的 whisper 字样瞎猜是谁转的
+    return how and (res .. "  " .. how) or res
+end
+
+return { SCHEMA = SCHEMA, run = run_asr }

@@ -1,4 +1,4 @@
--- helper/tts.lua — 本地 TTS，无网络。两条后端链：
+-- helper/lib/voice_tts.lua — 本地 TTS，无网络。两条后端链：
 --   piper  (VITS, 自带 libonnxruntime) : zh_CN-huayan-medium / en_US-lessac-medium
 --   sherpa-onnx (静态二进制)           : zh-baker (Matcha 3步, 快且自然)
 -- 环境变量：
@@ -13,11 +13,18 @@ local function home() return os.getenv("HOME") or "/root" end
 
 -- helper/ 自身的目录：源码树、安装版、盒子三处都能推出来（见 helper/lib/paths.lua 头注释）。
 -- 只用来找本仓库自带的附属文件（ttssrc/ttscli.py 之类），不参与模型/二进制定位。
+-- 本文件在 helper/lib/ 下（不是插件），往上一级才是 helper/。
 local HELPER = (function()
     local src = ((debug.getinfo(1, "S") or {}).source or ""):gsub("^@", "")
-    return src:match("^(.*)/[^/]+$")
-        or os.getenv("LITE_HELPER_DIR")
-        or (home() .. "/helper")
+    local dir = src:match("^(.*)/[^/]+$")
+    if dir then
+        if dir:match("/lib$") then
+            local up = dir:match("^(.*)/[^/]+$")
+            if up then return up end
+        end
+        return dir
+    end
+    return os.getenv("LITE_HELPER_DIR") or (home() .. "/helper")
 end)()
 local function helper_file(rel) return HELPER .. "/" .. rel end
 
@@ -478,18 +485,19 @@ local SCHEMA = {
     },
 }
 
-return {
-    schema = SCHEMA,
-    run = function(args)
-        args = args or {}
-        if args.action == "list" then return list_voices() end
-        local text = args.text
-        if not text or text == "" then
-            return "tts: 缺少 text（要合成的文字）；action=list 可看可用声音"
-        end
-        local ok, res, err = pcall(synth, args)
-        if not ok then return "tts 失败: " .. tostring(res) end
-        if not res then return "tts 失败: " .. tostring(err) end
-        return res
-    end,
-}
+-- 本文件是 helper/lib/ 里的共享实现（不是插件，不进工具清单），
+-- 插件入口统一在 helper/voice.lua。
+local function run_tts(args)
+    args = args or {}
+    if args.action == "list" then return list_voices() end
+    local text = args.text
+    if not text or text == "" then
+        return "tts: 缺少 text（要合成的文字）；action=list 可看可用声音"
+    end
+    local ok, res, err = pcall(synth, args)
+    if not ok then return "tts 失败: " .. tostring(res) end
+    if not res then return "tts 失败: " .. tostring(err) end
+    return res
+end
+
+return { SCHEMA = SCHEMA, run = run_tts, list = list_voices }

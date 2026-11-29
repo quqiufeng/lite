@@ -75,6 +75,20 @@ else
     echo "[INFO] ASR      not installed (optional, 语音模式关闭；见 README「可选 · 语音输入」)"
 fi
 
+# 交叉打包语音/OCR 守护（可选）：目标架构 gcc + sysroot 里的 sherpa/ORT
+XCC="${CROSS_CC:-aarch64-linux-gnu-gcc}"
+if command -v "$XCC" >/dev/null 2>&1; then
+    echo "[OK]   $XCC (交叉编 asrd/ttsd/ocrd，optional)"
+    _sr="${LITE_SYSROOT:-$HOME/arm64-sysroot}"
+    if [ -f "$_sr/opt/voice/lib/libsherpa-onnx-c-api.so" ] && [ -f "$_sr/opt/voice/lib/libonnxruntime.so" ]; then
+        echo "[OK]   sysroot  $_sr/opt/voice/lib (sherpa-onnx + ORT)"
+    else
+        echo "[INFO] sysroot  $_sr 缺 opt/voice/lib 下的 sherpa-onnx / ORT (optional, 打包会跳过语音守护)"
+    fi
+else
+    echo "[INFO] $XCC not installed (optional, 交叉包不含语音/OCR 守护；sudo apt install gcc-aarch64-linux-gnu)"
+fi
+
 for c in cc c++; do
     if command -v "$c" >/dev/null 2>&1; then
         echo "[OK]   $c"

@@ -1,0 +1,30 @@
+# ocrd — 常驻 PP-OCRv4 守护（unix socket /run/ocrd.sock）
+#
+# 部署：sudo cp helper/units/ocrd.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now ocrd
+# 路径一律用 systemd 说明符 %h（服务用户的家目录，root → /root），所以本机能跑、盒子也能跑。
+#
+# 为什么是 argv 而不是 Environment：ocrd.c 只读 argv（helper/ocrsrc/ocrd.c:52 `argc < 4` 就报用法），
+# 不认环境变量。所以模型/词表/套接字全压在 ExecStart 上，换路径只改这一行。
+# （asrd/ttsd 走 getenv，所以它们的 unit 是 Environment= 一堆；别把两者写法搞混。）
+#
+# ConditionPathExists 用 %h 也不会失效：路径不存在时服务**静默跳过**（不是失败），
+# `systemctl status` 会显示 "condition failed" —— 看到这个先查模型有没有下载（helper/scripts/）。
+# 验证：systemctl status ocrd；printf '' | nc -U /run/ocrd.sock
+[Unit]
+Description=Resident PP-OCRv4 daemon (unix socket /run/ocrd.sock)
+After=local-fs.target
+ConditionPathExists=%h/models/ocr/ch_PP-OCRv4_det_infer.onnx
+
+[Service]
+Type=simple
+Environment=LITE_HOME=%h/.local/share/lite
+# libonnxruntime.so.1 在 $LITE_HOME/lib（helper/build.sh 装好后才有）
+Environment=LD_LIBRARY_PATH=%h/.local/share/lite/lib
+ExecStart=%h/.local/share/lite/bin/ocrd %h/models/ocr/ch_PP-OCRv4_det_infer.onnx %h/models/ocr/ch_PP-OCRv4_rec_infer.onnx %h/models/ocr/ppocr_keys_v1.txt /run/ocrd.sock
+Restart=on-failure
+RestartSec=3
+# 模型常驻约 300M，小盒子（4G）上被 OOM killer 挑中的概率不低
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target

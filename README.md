@@ -281,11 +281,33 @@ sudo cp helper/units/*.service /etc/systemd/system/ && sudo systemctl enable --n
 | `lite-rms` | `$LITE_HOME/bin/lite-rms` | 每帧算 RMS，VAD 门限用（纯 libc，越小越好） |
 | `ocrd` + `libocr_simple.so` | `$LITE_HOME/bin/ocrd`、`lib/libocr_simple.so` | PP-OCRv4 + ORT；`lua/ffi/ocr.lua` 走 `/run/ocrd.sock`（`LITE_OCR_SOCK` 可改） |
 
+**模型侧入口只有一个插件 `voice`**（`helper/voice.lua`，实现下沉 `helper/lib/voice_{asr,tts}.lua`）：
+
+```bash
+./tools/run.sh --once --json '{"tool":"voice","args":{"action":"asr","path":"/tmp/a.wav"}}'
+# action=asr(路径/录音) | tts(文本→出声) | list(列声音) | fix(改完 ocr 绑定后热加载)
+```
+
 - 路径一律从 `$HOME`/`$LITE_HOME` 推（`helper/lib/paths.lua`），unit 里用 `%h`，**没有 `/root` 硬编码**。
 - 依赖：`$LITE_HOME/lib/sherpa`（sherpa-onnx 运行库）、ORT **1.29**（apt 的 1.21 在 dlopen 阶段 SIGILL）。
 - 模型下载：`helper/scripts/matcha_get.sh`、`melo_get.sh`（`LITE_MODELS` 可改根目录）。
 - 踩过的坑：`build.sh` 一律先编到 `/tmp/*.new` 再 `mv`（`cc -o 目标` 会先删旧二进制，链接失败就没得救）；
   `ocrd` 必须把 `ocr_simple.c` 一起编（否则 `undefined reference to ocr_simple_create`）。
+- **运行期不靠环境变量找库**：`asrd`/`ttsd`/`ocrd` 带 `RUNPATH $ORIGIN/../lib/sherpa:$ORIGIN/../lib`，
+  `libocr_simple.so` 带 `$ORIGIN:$ORIGIN/sherpa`。unit 里那份 `LD_LIBRARY_PATH` 只是兜底，
+  真正生效的是 rpath——所以 `<app>/bin` + `<app>/lib/sherpa` 摆对就能跑，与谁 exec 它无关。
+
+**打包（交叉编 + 装进包）**：`tools/package.sh` 会调 `helper/build.sh` 把六个产物交叉编到
+`dist/lite-linux-arm64/bin/`（不是从别处拷现成二进制），运行库进 `lib/sherpa/`：
+
+```bash
+LITE_SYSROOT=~/arm64-sysroot ./build_arm64.sh --package --deploy root@<盒子>   # 常规
+LITE_DIST_WITH_ORT=1 ./build_arm64.sh --package   # 连 34MB libonnxruntime 一起，装完即自足
+```
+
+ORT **默认不随包**（体积）；不带时目标机须自备（`/usr/lib` 或 `<app>/lib`），装完守护可能起不来
+——`cannot open shared object file: libonnxruntime.so` 就是这个。安装是 `rm -rf` 重铺 `<app>`，
+手工摆在里面的库会被清掉，**别指望 cp 一次就永久有效**。
 
 **构建期**：gcc / cmake / pkg-config / OpenMP、`libpng` `libjpeg` `libwebp` 开发包。
 

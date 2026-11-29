@@ -34,6 +34,11 @@ SHERPA_LIB=${SHERPA_LIB:-$LIB/sherpa}
 ORT_INC=${ORT_INC:-/usr/include/onnxruntime}
 CC=${CC:-cc}
 JOBS=$(nproc 2>/dev/null || echo 1)
+# 产物装到 <app>/bin，运行库在 <app>/lib/sherpa 与 <app>/lib：rpath 一律用 $ORIGIN 相对。
+# 别写绝对路径——交叉编时那是**编译机**的 $SHERPA_LIB（如 ~/arm64-sysroot/opt/voice/lib），
+# 目标机上不存在，只能靠 unit 里的 LD_LIBRARY_PATH 兜底；哪天忘了那条就 "cannot open
+# shared object"。单引号是刻意的：让 `$ORIGIN` 原样进 ELF，不在这里展开。
+RPATH='$ORIGIN/../lib/sherpa:$ORIGIN/../lib'
 
 # ORT 的 .so 目录：显式 > $LIB > ~/lib/ort。永远挑 1.29 那份，别让 ld 绑回 1.21。
 orf_dir() {
@@ -70,7 +75,7 @@ t_asrd() {
     need
     [ -d "$SHERPA_LIB" ] || die "缺 sherpa-onnx 运行库：$SHERPA_LIB（见 arm64fix.md §12.1）"
     build_exe asrd asrsrc/asrd.c -I"$HERE/asrsrc" -L"$SHERPA_LIB" \
-        -lsherpa-onnx-c-api -lonnxruntime -lm -Wl,-rpath,"$SHERPA_LIB"
+        -lsherpa-onnx-c-api -lonnxruntime -lm -Wl,-rpath,"$RPATH"
 }
 t_onlinetest() {
     need
@@ -86,15 +91,18 @@ t_ttsd() {
     [ -d "$SHERPA_LIB" ] || die "缺 sherpa-onnx 运行库：$SHERPA_LIB"
     [ -f "$HERE/ttssrc/c-api.h" ] || die "缺 helper/ttssrc/c-api.h"
     build_exe ttsd ttssrc/ttsd.c -I"$HERE/ttssrc" -L"$SHERPA_LIB" \
-        -lsherpa-onnx-c-api -lonnxruntime -lm -Wl,-rpath,"$SHERPA_LIB"
+        -lsherpa-onnx-c-api -lonnxruntime -lm -Wl,-rpath,"$RPATH"
 }
 t_libocr_simple() {
     need
     local od; od=$(orf_dir) || die "缺 libonnxruntime（1.29）：先按 arm64fix.md §3.2 放好"
     [ -d "$ORT_INC" ] || die "缺 onnxruntime 头文件：$ORT_INC（apt install onnxruntime-dev 或从 wheel 取）"
     say "cc -shared ocr_simple.c → $LIB/libocr_simple.so (ORT: $od)"
+    # 与可执行同理：这个 .so 由 lua/ffi/ocr.lua 从 <app>/lib 加载，ORT 在 <app>/lib
+    # 或 <app>/lib/sherpa，rpath 用 $ORIGIN 相对，别写编译机路径。
     "$CC" -O2 -fPIC -shared -I"$ORT_INC" "$HERE/ocrsrc/ocr_simple.c" \
-        -o "/tmp/libocr_simple.so.new" -L"$od" -lonnxruntime -lm || die "libocr_simple.so 编译失败"
+        -o "/tmp/libocr_simple.so.new" -L"$od" -lonnxruntime -lm \
+        -Wl,-rpath,'$ORIGIN:$ORIGIN/sherpa' || die "libocr_simple.so 编译失败"
     mv "/tmp/libocr_simple.so.new" "$LIB/libocr_simple.so"
     ok "$LIB/libocr_simple.so"
 }
@@ -104,7 +112,7 @@ t_ocrd() {
     # ocrd.c 只用 ocr_simple_* 的外部声明，实现必须一起编进来：
     # 单编 ocrd.c 会 undefined reference to ocr_simple_create（踩过）。
     build_exe ocrd ocrsrc/ocrd.c "$HERE/ocrsrc/ocr_simple.c" \
-        -I"$HERE/ocrsrc" -I"$ORT_INC" -L"$od" -lonnxruntime -lm
+        -I"$HERE/ocrsrc" -I"$ORT_INC" -L"$od" -lonnxruntime -lm -Wl,-rpath,"$RPATH"
 }
 t_bench() {
     need

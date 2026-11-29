@@ -100,12 +100,35 @@ ORT_CANDIDATES[#ORT_CANDIDATES + 1] = "/usr/lib/libonnxruntime.so.1"
 local M = {}
 local lib, handle, load_err, tried
 
+-- 退出时的 SIGSEGV（123 实测 rc=139）：LuaJIT 在 lua_close 里会把 ffi.load 拿到的
+-- 句柄 dlclose 掉（third_party/luajit/src/lj_clib.c:137），而 OCR 的句柄链是
+-- libocr_simple.so → libonnxruntime.so，ORT 又起了一池工作线程
+-- （ThreadPoolTempl::WorkerLoop）。映射被 munmap 后线程还在跑 → 崩在 WorkerLoop。
+-- 后果比崩溃本身严重：主进程走过进程内 OCR 再正常退出，退出码不是 75，/reboot 就失效。
+-- 修法：加载前先自己 dlopen 一份带 RTLD_NODELETE 的引用，LuaJIT 那边 dlclose 也不卸载。
+local RTLD_NOW, RTLD_NODELETE = 0x2, 0x1000
+local dlopen
+do
+    local ok = pcall(function()
+        ffi.cdef("void *dlopen(const char *file, int flags);")
+        dlopen = ffi.C.dlopen
+    end)
+    if not ok then dlopen = nil end -- 拿不到就退回老行为（崩也只是退出码问题）
+end
+local pinned = {}
+local function pin(path)
+    if not dlopen or not path or path == "" or pinned[path] then return end
+    pinned[path] = true
+    pcall(dlopen, path, RTLD_NOW + RTLD_NODELETE)
+end
+
 local function load_ort()
     for _, path in ipairs(ORT_CANDIDATES) do
         if path and path ~= "" then
             local f = io.open(path, "rb")
             if f then
                 f:close()
+                pin(path)
                 local ok = pcall(ffi.load, path, true)
                 if ok then return true end
             end
@@ -185,6 +208,7 @@ function M.loadable()
     if lib then return true end
     if not LIB then return false, "libocr_simple.so not found (set LITE_OCR_LIB)" end
     load_ort()
+    pin(LIB)
     local ok, h = pcall(ffi.load, LIB)
     if not ok then
         return false, "OCR library not available: " .. tostring(h)
@@ -225,6 +249,7 @@ function M.ready()
     end
 
     load_ort()
+    pin(LIB)
     local ok, h = pcall(ffi.load, LIB)
     if not ok then
         load_err = "OCR library not available: " .. tostring(h)

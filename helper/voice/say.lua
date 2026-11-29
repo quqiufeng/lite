@@ -1,8 +1,8 @@
--- say.lua  CLI 包一层 helper/tts.lua，供守护进程/脚本直接调用
+-- say.lua  CLI 包一层 helper/lib/voice_tts.lua，供守护进程/脚本直接调用
 -- 用法: lite-lua say.lua "要说的字" [voice] [volume]
--- 定位 helper/tts.lua：本文件在 helper/voice/ 下，往上退一级就是 helper/（源码树/安装版/盒子都成立）
+-- 定位 helper/lib/voice_tts.lua：本文件在 helper/voice/ 下，往上退一级就是 helper/（源码树/安装版/盒子都成立）
 local HERE = ((debug.getinfo(1, "S") or {}).source or ""):gsub("^@", ""):match("^(.*)/[^/]+$") or "helper/voice"
-local TTS = os.getenv("LITE_TTS_LIB") or (HERE .. "/../tts.lua")
+local TTS = os.getenv("LITE_TTS_LIB") or (HERE .. "/../lib/voice_tts.lua")
 local text = (arg and arg[1]) or os.getenv("VOICE_TTS_TEXT")
 if not text or text == "" then print("say: 缺少文本"); os.exit(1) end
 local f, e = loadfile(TTS)
