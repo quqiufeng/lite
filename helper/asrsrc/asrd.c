@@ -16,6 +16,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include "c-api.h"
 
 #define MAXLINE 4096
@@ -251,8 +252,19 @@ int main(void) {
   const char *lang = getenv("ASR_LANG");
   const char *itn = getenv("ASR_ITN");
   const char *thr = getenv("ASR_THREADS");
-  if (!model) model = "/root/models/sensevoice/model.int8.onnx";
-  if (!tokens) tokens = "/root/models/sensevoice/tokens.txt";
+  // 兜底路径别再写 /root：root 之外跑（普通用户 / 换 home）就 silently 指向不存在的模型，
+  // 表现是 asrd 起来但每次识别都 read_wave_failed 之外还先报模型加载失败。
+  static char model_buf[1024], tokens_buf[1024];
+  const char *home = getenv("HOME");
+  if (!home || !*home) home = "/root";
+  if (!model) {
+    snprintf(model_buf, sizeof model_buf, "%s/models/sensevoice/model.int8.onnx", home);
+    model = model_buf;
+  }
+  if (!tokens) {
+    snprintf(tokens_buf, sizeof tokens_buf, "%s/models/sensevoice/tokens.txt", home);
+    tokens = tokens_buf;
+  }
   if (!sockpath) sockpath = "/run/asrd.sock";
   if (!lang) lang = "auto";
 
@@ -294,6 +306,12 @@ int main(void) {
   for (;;) {
     int c = accept(fd, NULL, NULL);
     if (c < 0) continue;
+    // 主循环是 accept → 服务到 EOF 才 accept 下一个：一个连上来不说话的客户端（被杀的
+    // asrctl、调试时挂住的连接）能把整个守护进程卡死，之后 PING 也排队，表现是
+    // 「asrd active、socket 在 listen、但所有调用都超时」。加读超时兜底（asrctl 每次调用
+    // 新连一个连接，帧间隔不会走同一个连接，60s 足够）。
+    struct timeval tv; tv.tv_sec = 60; tv.tv_usec = 0;
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     FILE *f = fdopen(c, "r+");
     if (!f) { close(c); continue; }
     char line[MAXLINE], resp[16384];

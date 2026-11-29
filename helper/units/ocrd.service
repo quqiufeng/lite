@@ -3,24 +3,29 @@
 # 部署：sudo cp helper/units/ocrd.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now ocrd
 # 路径一律用 systemd 说明符 %h（服务用户的家目录，root → /root），所以本机能跑、盒子也能跑。
 #
-# 为什么是 argv 而不是 Environment：ocrd.c 只读 argv（helper/ocrsrc/ocrd.c:52 `argc < 4` 就报用法），
-# 不认环境变量。所以模型/词表/套接字全压在 ExecStart 上，换路径只改这一行。
-# （asrd/ttsd 走 getenv，所以它们的 unit 是 Environment= 一堆；别把两者写法搞混。）
+# 模型路径不写在 ExecStart 上：ocrd.c 认 OCR_DET/OCR_REC/OCR_KEYS/OCR_SOCK 环境变量，
+# 而且不给路径时会自己按候选目录找（OCR_DIR > $LITE_HOME/models/ocr > $HOME/models/ocr > /data/models/ocr）。
+# 于是本机（/data/models/ocr）和盒子（~/models/ocr）用同一份 unit，不必改。
+# argv 老写法（ocrd det rec keys sock）仍然认，向后兼容。
 #
-# ConditionPathExists 用 %h 也不会失效：路径不存在时服务**静默跳过**（不是失败），
-# `systemctl status` 会显示 "condition failed" —— 看到这个先查模型有没有下载（helper/scripts/）。
-# 验证：systemctl status ocrd；printf '' | nc -U /run/ocrd.sock
+# 所以这里也**不要**再写 ConditionPathExists 钉某个绝对路径：路径不存在时服务会静默跳过
+# （`systemctl status` 显示 "condition failed"），看起来像"装了却没生效"。
+# 真没模型时 ocrd 自己退出码 2 并在 journal 里报清楚试过哪些目录 —— 那比静默跳过好查得多。
+# 验证：systemctl status ocrd；printf 'PING\n' | nc -U /run/ocrd.sock
 [Unit]
 Description=Resident PP-OCRv4 daemon (unix socket /run/ocrd.sock)
 After=local-fs.target
-ConditionPathExists=%h/models/ocr/ch_PP-OCRv4_det_infer.onnx
+# 没模型的机器上 ocrd 秒退：限次后 systemd 自己停手，不再无限重启刷日志。
+# 这两个键属于 [Unit] —— 写进 [Service] 会报 "Unknown key ... ignoring"（踩过）
+StartLimitIntervalSec=60
+StartLimitBurst=3
 
 [Service]
 Type=simple
 Environment=LITE_HOME=%h/.local/share/lite
 # libonnxruntime.so.1 在 $LITE_HOME/lib（helper/build.sh 装好后才有）
 Environment=LD_LIBRARY_PATH=%h/.local/share/lite/lib
-ExecStart=%h/.local/share/lite/bin/ocrd %h/models/ocr/ch_PP-OCRv4_det_infer.onnx %h/models/ocr/ch_PP-OCRv4_rec_infer.onnx %h/models/ocr/ppocr_keys_v1.txt /run/ocrd.sock
+ExecStart=%h/.local/share/lite/bin/ocrd
 Restart=on-failure
 RestartSec=3
 # 模型常驻约 300M，小盒子（4G）上被 OOM killer 挑中的概率不低

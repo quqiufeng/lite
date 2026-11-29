@@ -300,6 +300,40 @@ local function normalize(out)
     end
 end
 
+-- 放音设备：别写死 plughw:2,0。卡号是「这台机器上插了什么」的函数：
+--   本机 = card 1 (NICEHCK NK1 MAX, USB)，123 = card 3 (LC2100, USB)，都挂 USB，
+--   但中间隔着 H616 Codec / NVidia HDMI / ALC892，序号天然不同。写死 2 的后果是
+--   本机落到 ALC892 板载、123 上那张卡根本不存在 → 只有 aplay 默认设备兜底在撑，
+--   听起来"能用"其实是在往系统默认（HDMI）丢声音。
+-- 顺序：args.device/LITE_TTS_DEV 显式给 → 第一个带 USB 的声卡 → nil（交给 aplay 默认）。
+local function usb_play_dev()
+    local p = io.popen("aplay -l 2>/dev/null", "r")
+    if not p then return nil end
+    local txt = p:read("*a") or ""
+    p:close()
+    for line in txt:gmatch("[^\n]+") do
+        if line:find("^card%s+%d+:") and line:lower():find("usb") then
+            local c = tonumber(line:match("^card%s+(%d+):"))
+            local d = tonumber(line:match("device%s+(%d+):")) or 0
+            if c then return c, d end
+        end
+    end
+    return nil
+end
+
+-- 返回 dev（可为 nil）、card（amixer 用，可为 nil）
+local function pick_dev(args)
+    local explicit = args.device or os.getenv("LITE_TTS_DEV")
+    if explicit and explicit ~= "" then
+        local c = tonumber(explicit:match("plughw:(%d+),") or explicit:match("hw:(%d+),")
+            or explicit:match("^plughw:(%d+)$") or explicit:match("^hw:(%d+)$"))
+        return explicit, tonumber(args.card) or c
+    end
+    local c, d = usb_play_dev()
+    if c then return string.format("plughw:%d,%d", c, d), tonumber(args.card) or c end
+    return nil, tonumber(args.card)
+end
+
 local function play_file(args, out)
     local played, play_err = false, nil
     local function try_play(dev)
@@ -309,14 +343,15 @@ local function play_file(args, out)
         play_err = log:gsub("%s+$", "")
         return false
     end
-    local dev = args.device or os.getenv("LITE_TTS_DEV") or "plughw:2,0"
-    local card = tonumber(args.card) or 2
+    local dev, card = pick_dev(args)
     -- volume 只对这一次放音生效：先记住当前值，放完立刻恢复。
     -- 以前是直接 sset 永久改混音器，一次 volume=50 就把整机按到 32/63(-31dB) 再也不回升，
     -- 后面每次提示音都小声，只能靠人发现。现在必须自恢复。
     local vol = tonumber(args.volume)
     local saved
-    if vol then
+    -- card 可能为 nil（机器上没有 USB 声卡，dev 也退成 aplay 默认）：
+    -- 这时不能猜卡号去 amixer -c 0，否则会去动板载 HDMI 的混音器。
+    if vol and card then
         vol = math.max(0, math.min(100, vol))
         local st = run(string.format("amixer -c %d sget 'PCM' 2>/dev/null", card)) or ""
         saved = st:match("Playback%s+(%d+)%s+%[")

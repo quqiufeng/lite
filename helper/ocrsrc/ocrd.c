@@ -49,12 +49,63 @@ static int write_all(int fd, const char *buf, size_t n){
     return 0;
 }
 
+static int file_ok(const char *p){
+    return p && *p && access(p, R_OK) == 0;
+}
+
+// 一个目录里三件套齐了才算数（半套模型比没模型更难查：加载阶段才炸）
+static int try_dir(const char *dir, char *det, char *rec, char *keys, size_t cap){
+    if (!dir || !*dir) return 0;
+    snprintf(det, cap, "%s/ch_PP-OCRv4_det_infer.onnx", dir);
+    snprintf(rec, cap, "%s/ch_PP-OCRv4_rec_infer.onnx", dir);
+    snprintf(keys, cap, "%s/ppocr_keys_v1.txt", dir);
+    return file_ok(det) && file_ok(rec) && file_ok(keys);
+}
+
 int main(int argc, char **argv){
-    if (argc < 4) {
-        fprintf(stderr, "usage: ocrd <det> <rec> <dict> [sock=/run/ocrd.sock]\n");
-        return 2;
+    // 解析顺序：argv > OCR_DET/OCR_REC/OCR_KEYS/OCR_SOCK > 自动找模型目录。
+    // 早先是硬性 argc>=4 + 只读 argv，于是 unit 里三条绝对路径 + 一条 ConditionPathExists
+    // 把布局钉死：换台机器（本机模型在 /data/models/ocr，盒子上在 ~/models/ocr）就得改 unit，
+    // 否则服务"静默跳过"。现在跟 asrd/ttsd 一样认环境变量，argv 保留向后兼容。
+    static char det_buf[1024], rec_buf[1024], keys_buf[1024];
+    static char d_lite[1024], d_home[1024], lite_buf[1024];
+
+    const char *home = getenv("HOME");
+    if (!home || !*home) home = "/root";
+    const char *lite = getenv("LITE_HOME");
+    if (!lite || !*lite) {
+        snprintf(lite_buf, sizeof lite_buf, "%s/.local/share/lite", home);
+        lite = lite_buf;
     }
-    const char *sockpath = argc > 4 ? argv[4] : "/run/ocrd.sock";
+
+    const char *det  = argc > 1 ? argv[1] : getenv("OCR_DET");
+    const char *rec  = argc > 2 ? argv[2] : getenv("OCR_REC");
+    const char *keys = argc > 3 ? argv[3] : getenv("OCR_KEYS");
+    const char *sockpath = argc > 4 ? argv[4] : getenv("OCR_SOCK");
+    if (!sockpath || !*sockpath) sockpath = "/run/ocrd.sock";
+
+    if (!det || !*det || !rec || !*rec || !keys || !*keys) {
+        // 候选顺序：OCR_DIR > $LITE_HOME/models/ocr（安装版）> $HOME/models/ocr（盒子手工布局）> /data/models/ocr（本机）
+        snprintf(d_lite, sizeof d_lite, "%s/models/ocr", lite);
+        snprintf(d_home, sizeof d_home, "%s/models/ocr", home);
+        const char *dirs[4];
+        int n = 0;
+        const char *explicit = getenv("OCR_DIR");
+        if (explicit && *explicit) dirs[n++] = explicit;
+        dirs[n++] = d_lite;
+        dirs[n++] = d_home;
+        dirs[n++] = "/data/models/ocr";
+        int found = 0;
+        for (int i = 0; i < n && !found; i++) {
+            found = try_dir(dirs[i], det_buf, rec_buf, keys_buf, sizeof det_buf);
+        }
+        if (!found) {
+            fprintf(stderr, "ocrd: 找不到 OCR 模型（试过 OCR_DIR、%s、%s、/data/models/ocr）；"
+                    "用 OCR_DIR=… 或 argv 指定\n", d_lite, d_home);
+            return 2;
+        }
+        det = det_buf; rec = rec_buf; keys = keys_buf;
+    }
 
     // 模型加载阶段把 stdout/stderr 接住（libocr 会往 stdout 打诊断），
     // 加载完再放回 stderr，保证 socket 协议不被污染。
@@ -62,7 +113,7 @@ int main(int argc, char **argv){
     int saved_out = dup(1), saved_err = dup(2);
     if (devnull >= 0) { dup2(devnull, 1); dup2(devnull, 2); }
 
-    ocr_simple_t *h = ocr_simple_create(argv[1], argv[2], argv[3]);
+    ocr_simple_t *h = ocr_simple_create(det, rec, keys);
 
     if (saved_out >= 0) { dup2(saved_out, 2); }  // 后续诊断走 stderr
     if (saved_err >= 0) { dup2(saved_err, 2); }

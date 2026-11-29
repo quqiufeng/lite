@@ -45,22 +45,57 @@ end
 
 local function ghome() return os.getenv("HOME") or "/root" end
 
+-- 目录里第一个匹配的文件（模型文件名不固定：量化档 -q4_k/-q5_1/-q8_0/-f16、后缀 .bin/.gguf）。
+-- 写死一个名字的代价是「文件明明在却认不出来」，然后静默退成另一个后端。
+local function scan_dir(dir, pat)
+  local d = (dir:gsub("'", "'\\''"))
+  local p = io.popen(string.format("ls -1 '%s'/" .. pat .. " 2>/dev/null", d))
+  if not p then return nil end
+  local first
+  for line in p:lines() do
+    if line ~= "" then first = first or line end
+  end
+  p:close()
+  return first
+end
+
 -- 三套候选，按存在性挑：本机(SenseVoice) 与 123($LITE_HOME/bin) 都不必设变量
 local function sv_bin()
   return pick({ "/opt/SenseVoice.cpp/bin/sense-voice-main", lhome() .. "/bin/sense-voice-main",
     "/usr/local/bin/sense-voice-main" })
 end
 local function sv_model()
-  return pick({ "/data/models/sense-voice-small-q4_k.gguf", ghome() .. "/models/sensevoice/sense-voice-small-q4_k.gguf",
-    lhome() .. "/models/sensevoice/sense-voice-small-q4_k.gguf", ghome() .. "/models/sensevoice/sense-voice-small.gguf" })
+  -- sense-voice-main 只吃 gguf；同目录下的 *.onnx 是 asrd(sherpa) 用的，别混进来。
+  local dirs = { "/data/models", ghome() .. "/models/sensevoice", lhome() .. "/models/sensevoice" }
+  local hit = scan_dir("/data/models", "sense-voice*.gguf")
+  if hit then return hit end
+  for _, d in ipairs(dirs) do
+    hit = scan_dir(d, "*.gguf")
+    if hit then return hit end
+  end
+  return "/data/models/sense-voice-small-q4_k.gguf"
 end
 local function wh_bin()
   return pick({ lhome() .. "/bin/whisper-cli", ghome() .. "/src/whisper.cpp/build/bin/whisper-cli",
     "/opt/whisper.cpp/build/bin/whisper-cli", "/usr/local/bin/whisper-cli" })
 end
 local function wh_model()
-  return pick({ ghome() .. "/models/whisper/ggml-base.bin", lhome() .. "/models/whisper/ggml-base.bin",
-    "/data/models/whisper/ggml-base.bin" })
+  local dirs = { ghome() .. "/models/whisper", lhome() .. "/models/whisper", "/data/models/whisper" }
+  local names = { "ggml-base.bin", "ggml-base-q5_1.bin", "ggml-base-q8_0.bin", "ggml-base-f16.bin",
+    "ggml-small.bin", "ggml-small-q5_1.bin", "ggml-medium.bin" }
+  local list = {}
+  for _, d in ipairs(dirs) do
+    for _, n in ipairs(names) do list[#list + 1] = d .. "/" .. n end
+  end
+  for _, p in ipairs(list) do
+    if exists(p) then return p end
+  end
+  -- 名字都不中：按「哪个目录真有 ggml-*.bin」兜底，先 base 再其它
+  for _, d in ipairs(dirs) do
+    local hit = scan_dir(d, "ggml-base*.bin") or scan_dir(d, "ggml-*.bin")
+    if hit then return hit end
+  end
+  return list[1]
 end
 
 -- 分段是自适应的（VAD 在前台 bash 里逐帧做）：说完一段静音 LITE_VOICE_TAIL 秒
