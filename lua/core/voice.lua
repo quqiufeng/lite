@@ -21,15 +21,64 @@ local function env(k, d)
   return d
 end
 
+-- 多路径候选：SENSEVOICE_BIN/MODEL 显式设了就用它（不存在也照用，报错才指得到用户设的路径），
+-- 否则按顺序取第一个存在的。本机是 /opt/SenseVoice.cpp + /data/models 布局，
+-- 123 盒子上是 $LITE_HOME/bin + ~/models 布局——同一份代码两边都不必 export。
+local function exists(p)
+  local f = io.open(p, "r")
+  if f then f:close() return true end
+  return false
+end
+
+local function pick(list)
+  for _, p in ipairs(list) do
+    if exists(p) then return p end
+  end
+  return list[1]
+end
+
+local function lhome()
+  local d = os.getenv("LITE_HOME")
+  if d and d ~= "" then return (d:gsub("/+$", "")) end
+  return (os.getenv("HOME") or "/root") .. "/.local/share/lite"
+end
+
+local function ghome() return os.getenv("HOME") or "/root" end
+
+-- 三套候选，按存在性挑：本机(SenseVoice) 与 123($LITE_HOME/bin) 都不必设变量
+local function sv_bin()
+  return pick({ "/opt/SenseVoice.cpp/bin/sense-voice-main", lhome() .. "/bin/sense-voice-main",
+    "/usr/local/bin/sense-voice-main" })
+end
+local function sv_model()
+  return pick({ "/data/models/sense-voice-small-q4_k.gguf", ghome() .. "/models/sensevoice/sense-voice-small-q4_k.gguf",
+    lhome() .. "/models/sensevoice/sense-voice-small-q4_k.gguf", ghome() .. "/models/sensevoice/sense-voice-small.gguf" })
+end
+local function wh_bin()
+  return pick({ lhome() .. "/bin/whisper-cli", ghome() .. "/src/whisper.cpp/build/bin/whisper-cli",
+    "/opt/whisper.cpp/build/bin/whisper-cli", "/usr/local/bin/whisper-cli" })
+end
+local function wh_model()
+  return pick({ ghome() .. "/models/whisper/ggml-base.bin", lhome() .. "/models/whisper/ggml-base.bin",
+    "/data/models/whisper/ggml-base.bin" })
+end
+
 -- 分段是自适应的（VAD 在前台 bash 里逐帧做）：说完一段静音 LITE_VOICE_TAIL 秒
 -- 才收尾转写，所以一句话说完前不会被打断；LITE_VOICE_CHUNK 只是单段上限。
 function M.cfg()
+  -- 后端可执行+模型：SenseVoice 缺了但有 whisper-cli 就整套换过去（.bin/ggml 判据见 M.backend）
+  local asr_bin, asr_model
+  if not os.getenv("SENSEVOICE_BIN") and not exists(sv_bin()) and exists(wh_bin()) then
+    asr_bin, asr_model = wh_bin(), wh_model()
+  else
+    asr_bin, asr_model = sv_bin(), sv_model()
+  end
   local c = {
     mic    = env("LITE_VOICE_MIC", env("VOICE_MIC_DEV", "default")),
     fmt    = env("LITE_VOICE_FMT", "pulse"),   -- ffmpeg 输入格式：pulse / alsa
     ff     = env("LITE_FFMPEG", "ffmpeg"),     -- 指定 ffmpeg（PATH 里的静态版可能不带 alsa）
-    bin    = env("SENSEVOICE_BIN", "/opt/SenseVoice.cpp/bin/sense-voice-main"),
-    model  = env("SENSEVOICE_MODEL", "/data/models/sense-voice-small-q4_k.gguf"),
+    bin    = env("SENSEVOICE_BIN", asr_bin),
+    model  = env("SENSEVOICE_MODEL", asr_model),
     lang   = env("SENSEVOICE_LANG", "auto"),   -- auto 可辨 zh/en/yue/ja/ko
     thread = env("SENSEVOICE_THREADS", "4"),
     -- 兼容层：老代码只认 SenseVoice.cpp 的参数风格(见文件头)。本机没有 SenseVoice，
@@ -57,12 +106,6 @@ function M.cfg()
   -- dB 门限换算成 s16 满量程 32768 下的 RMS 振幅
   c.thr = math.max(1, math.floor(32768 * 10 ^ (c.gate / 20)))
   return c
-end
-
-local function exists(p)
-  local f = io.open(p, "r")
-  if f then f:close() return true end
-  return false
 end
 
 function M.available()

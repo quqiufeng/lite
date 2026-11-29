@@ -1,13 +1,15 @@
 -- helper/lib/voice_tts.lua — 本地 TTS，无网络。两条后端链：
 --   piper  (VITS, 自带 libonnxruntime) : zh_CN-huayan-medium / en_US-lessac-medium
 --   sherpa-onnx (静态二进制)           : zh-baker (Matcha 3步, 快且自然)
--- 环境变量：
---   LITE_PIPER_ROOT     piper 二进制目录，默认 ~/.local/share/lite/third_party/piper
---   LITE_PIPER_MODELS   声音模型目录，默认 ~/models/piper
---   LITE_SHERPA_BIN     sherpa-onnx-offline-tts 路径，默认 ~/.local/share/lite/third_party/sherpa-onnx
---   LITE_SHERPA_MODELS  sherpa 模型根目录，默认 ~/models/sherpa
---   LITE_TTS_VOICE      默认声音（不给 voice 时按语言自动选）
+-- 环境变量（都可不设：下面每一项默认都按**多路径候选**探测，本机/123 各命中各的）
+--   LITE_PIPER_ROOT     piper 二进制目录（候选：$LITE_HOME/third_party/piper、/opt/piper、~/piper）
+--   LITE_PIPER_MODELS   声音模型目录（候选：~/models/piper、$LITE_HOME/models/piper、/data/models/piper）
+--   LITE_SHERPA_BIN     sherpa-onnx-offline-tts 的**目录或完整路径**
+--                       （候选：$LITE_HOME/third_party/sherpa-onnx、/opt/sherpa-onnx/bin、~/sherpa-onnx/bin）
+--   LITE_SHERPA_MODELS  sherpa 模型根（候选：~/models/sherpa、$LITE_HOME/models/sherpa、/data/models）
+--   LITE_TTS_VOICE      默认声音（不给 voice 时按语言自动选**真能用的**那个）
 --   LITE_TTS_DEV        放音设备，默认 plughw:2,0（USB 声卡 LC2100）
+-- 声音：zh-baker(Matcha, 123) / zh-kokoro,en-kokoro(Kokoro 多语, 本机) / piper(*.onnx)
 -- 实测（A53 ×4）：piper 0.9x 实时；zh-baker RTF≈1.0（MeloTTS 因 RTF≈7.2 已删，2026-11-29）
 local function home() return os.getenv("HOME") or "/root" end
 
@@ -36,15 +38,67 @@ local function envdir(name, def)
     return def
 end
 
-local function piper_root() return envdir("LITE_PIPER_ROOT", home() .. "/.local/share/lite/third_party/piper") end
-local function piper_models() return envdir("LITE_PIPER_MODELS", home() .. "/models/piper") end
-local function sherpa_bin() return envdir("LITE_SHERPA_BIN", home() .. "/.local/share/lite/third_party/sherpa-onnx") .. "/sherpa-onnx-offline-tts" end
-local function sherpa_models() return envdir("LITE_SHERPA_MODELS", home() .. "/models/sherpa") end
-
 local function exists(p)
     local f = io.open(p, "rb")
     if f then f:close(); return true end
     return false
+end
+
+-- 多路径候选：**环境变量优先**（设了就照用，不存在也不另找——否则用户永远看不到
+-- 自己写错的那个路径），否则按顺序取第一个真有的。
+-- marker 给目录用：目录里得真有这个文件才算数（空目录/残留目录不算）。
+-- 这样同一份代码在本机（/opt + /data/models）和 123 盒子（$LITE_HOME + ~/models）
+-- 都是「按存在性挑」，不靠谁去设环境变量。
+local function pick(list, marker)
+    for _, p in ipairs(list) do
+        p = strip(p)
+        if exists(marker and (p .. "/" .. marker) or p) then return p end
+    end
+    return strip(list[1])
+end
+
+local LITE_HOME_DIR = envdir("LITE_HOME", home() .. "/.local/share/lite")
+
+local function piper_root()
+    return envdir("LITE_PIPER_ROOT", pick({
+        LITE_HOME_DIR .. "/third_party/piper",
+        "/opt/piper",
+        home() .. "/piper",
+    }, "piper"))
+end
+
+local function piper_models()
+    return envdir("LITE_PIPER_MODELS", pick({
+        home() .. "/models/piper",
+        LITE_HOME_DIR .. "/models/piper",
+        "/data/models/piper",
+    }))
+end
+
+-- LITE_SHERPA_BIN 历史上是「目录」（再拼 /sherpa-onnx-offline-tts）；
+-- 现在也直接认完整二进制路径，免得为了换个布局再造一个变量。
+local function sherpa_bin()
+    local e = os.getenv("LITE_SHERPA_BIN")
+    if e and e ~= "" then
+        e = strip(e)
+        if e:match("sherpa%-onnx%-offline%-tts$") then return e end
+        return e .. "/sherpa-onnx-offline-tts"
+    end
+    return pick({
+        LITE_HOME_DIR .. "/third_party/sherpa-onnx/sherpa-onnx-offline-tts",
+        "/opt/sherpa-onnx/bin/sherpa-onnx-offline-tts",
+        home() .. "/sherpa-onnx/bin/sherpa-onnx-offline-tts",
+        "/usr/local/bin/sherpa-onnx-offline-tts",
+    })
+end
+
+-- 老变量仍然有效（LITE_SHERPA_MODELS 指定模型根），默认按布局猜。
+local function sherpa_models()
+    return envdir("LITE_SHERPA_MODELS", pick({
+        home() .. "/models/sherpa",
+        LITE_HOME_DIR .. "/models/sherpa",
+        "/data/models",
+    }))
 end
 
 local function shq(s) return "'" .. tostring(s):gsub("'", "'\\''") .. "'" end
@@ -73,23 +127,75 @@ local function json_esc(s)
     end))
 end
 
--- sherpa 侧声音表：voice 名 → 目录 + 模型文件 + 类型
+-- sherpa 侧声音表：每项给**多个候选目录**，第一个真有模型文件的生效。
+-- 本机命中 /data/models，123 命中 ~/models/sherpa，谁都不用设环境变量。
+--   matcha zh-baker : 123 盒子（Matcha 3步）
+--   kokoro          : 多语模型；中文靠 lexicon-zh.txt，无需额外词典
 local function sherpa_voices()
     local root = sherpa_models()
+    local sherpa = home() .. "/models/sherpa"
+    local kokoro = {
+        root .. "/kokoro-multi-lang-v1_0",
+        "/data/models/kokoro-multi-lang-v1_0",
+        sherpa .. "/kokoro-multi-lang-v1_0",
+    }
     return {
         ["zh-baker"] = {
-            kind = "matcha", label = "中文女声·Matcha 3步（快，自然）",
-            dir = root .. "/matcha-icefall-zh-baker",
-            model = "model-steps-3.onnx",
-            vocoder = root .. "/vocos-22khz-univ.onnx",
-            langs = "zh",
+            kind = "matcha", label = "中文女声·Matcha 3步（快，自然）", langs = "zh",
+            dirs = { root .. "/matcha-icefall-zh-baker", sherpa .. "/matcha-icefall-zh-baker" },
+            models = { "model-steps-3.onnx" },
+            vocoders = { root .. "/vocos-22khz-univ.onnx", sherpa .. "/vocos-22khz-univ.onnx",
+                "/data/models/vocos-22khz-univ.onnx" },
+        },
+        ["zh-kokoro"] = {
+            kind = "kokoro", label = "中文女声·Kokoro 多语（自然）", langs = "zh", sid = 3,
+            dirs = kokoro, models = { "model.onnx", "kokoro-v1.0.fp16.onnx" },
+        },
+        ["en-kokoro"] = {
+            kind = "kokoro", label = "英文女声·Kokoro（自然）", langs = "en", sid = 0,
+            dirs = kokoro, models = { "model.onnx", "kokoro-v1.0.fp16.onnx" },
         },
     }
 end
 
-local SHERPA_ORDER = { "zh-baker" }
+local SHERPA_ORDER = { "zh-baker", "zh-kokoro", "en-kokoro" }
 
 local function has_cjk(s) return (s:find("[\228-\233][\128-\191]") ~= nil) end
+
+-- 候选目录里第一个真有模型文件的 → 目录, 模型文件名；全都没有返回 nil
+local function voice_dir(v)
+    for _, d in ipairs(v.dirs or {}) do
+        d = strip(d)
+        for _, m in ipairs(v.models or {}) do
+            if exists(d .. "/" .. m) then return d, m end
+        end
+    end
+    return nil
+end
+
+local function first_file(list)
+    for _, p in ipairs(list) do
+        if exists(strip(p)) then return strip(p) end
+    end
+    return nil
+end
+
+-- 默认声音：**能用的才算默认**。老逻辑写死 zh-baker，本机没这模型就直接失败，
+-- 明明同一个二进制 + kokoro 模型就能出声。
+local function pick_default(sv, text)
+    local want = has_cjk(text)
+        and { "zh-baker", "zh-kokoro" }
+        or { "en_US-lessac-medium", "en-kokoro" }
+    for _, name in ipairs(want) do
+        local v = sv[name]
+        if v then
+            if voice_dir(v) then return name end
+        elseif exists(piper_models() .. "/" .. name .. ".onnx") then
+            return name
+        end
+    end
+    return want[1]
+end
 
 local function list_voices()
     local lines = {}
@@ -108,12 +214,13 @@ local function list_voices()
     local sv = sherpa_voices()
     for _, name in ipairs(SHERPA_ORDER) do
         local v = sv[name]
-        local ready = exists(v.dir .. "/" .. v.model)
-        lines[#lines + 1] = string.format("  %-22s sherpa %s%s", name, v.label, ready and "" or "（模型缺失）")
+        local dir = voice_dir(v)
+        lines[#lines + 1] = string.format("  %-22s %-6s %s%s", name, v.kind, v.label,
+            dir and "" or ("（模型缺失：找过 " .. table.concat(v.dirs, " / ") .. "）"))
     end
-    return "可用声音（piper: " .. pdir .. "，sherpa: " .. sherpa_models() .. "）：\n"
+    return "可用声音（piper: " .. pdir .. "，sherpa: " .. sherpa_bin() .. "）：\n"
         .. table.concat(lines, "\n")
-        .. "\n不给 voice 时按文本自动选：含中文→zh-baker，纯英文→en_US-lessac-medium"
+        .. "\n不给 voice 时按文本自动选**真能用的**：中文 zh-baker → zh-kokoro，英文 en_US-lessac-medium → en-kokoro"
 end
 
 -- 不能假设 44 字节标准头：piper/ffmpeg 产出的 wav 常带 LIST/INFO 块，
@@ -379,10 +486,13 @@ local function synth_sherpa(args, name, v)
         if o then return o, nil, dt, v.kind end
     end
     if not exists(bin) then
-        return nil, "找不到 " .. bin .. " — 或设 LITE_SHERPA_BIN 指向 sherpa-onnx-offline-tts 所在目录"
+        return nil, "找不到 " .. bin .. " — 或设 LITE_SHERPA_BIN 指向 sherpa-onnx-offline-tts 所在目录/完整路径"
     end
-    local model = v.dir .. "/" .. v.model
-    if not exists(model) then return nil, "模型缺失 " .. model end
+    local dir, mfile = voice_dir(v)
+    if not dir then
+        return nil, "模型缺失 " .. name .. "（找过 " .. table.concat(v.dirs, " / ") .. "）"
+    end
+    local model = dir .. "/" .. mfile
     local out = out_path(args)
     local threads = tonumber(args.threads) or 4
     local speed = tonumber(args.speed)
@@ -393,14 +503,34 @@ local function synth_sherpa(args, name, v)
         "--output-filename=" .. shq(out),
     }
     if v.kind == "matcha" then
+        local vocoder = first_file(v.vocoders)
+        if not vocoder then return nil, "vocoder 缺失（找过 " .. table.concat(v.vocoders, " / ") .. "）" end
         parts[#parts + 1] = "--matcha-acoustic-model=" .. shq(model)
-        parts[#parts + 1] = "--matcha-vocoder=" .. shq(v.vocoder)
-        parts[#parts + 1] = "--matcha-tokens=" .. shq(v.dir .. "/tokens.txt")
-        parts[#parts + 1] = "--matcha-lexicon=" .. shq(v.dir .. "/lexicon.txt")
+        parts[#parts + 1] = "--matcha-vocoder=" .. shq(vocoder)
+        parts[#parts + 1] = "--matcha-tokens=" .. shq(dir .. "/tokens.txt")
+        parts[#parts + 1] = "--matcha-lexicon=" .. shq(dir .. "/lexicon.txt")
+    elseif v.kind == "kokoro" then
+        -- Kokoro 多语模型的参数形态（实测本机 1.3(加载)+4s）：
+        --   tokens=tokens.txt, voices=voices.bin|voices-v1.0.bin,
+        --   data-dir=espeak-ng-data（缺了报 "Please provide --kokoro-data-dir"）,
+        --   lexicon 只给真有的那几个文件（中文靠 lexicon-zh.txt）
+        local voices = first_file({ dir .. "/voices.bin", dir .. "/voices-v1.0.bin" })
+        if not voices then return nil, "Kokoro voices.bin 缺失（" .. dir .. "）" end
+        local lex = {}
+        for _, f in ipairs({ "lexicon-us-en.txt", "lexicon-zh.txt" }) do
+            if exists(dir .. "/" .. f) then lex[#lex + 1] = dir .. "/" .. f end
+        end
+        parts[#parts + 1] = "--kokoro-model=" .. shq(model)
+        parts[#parts + 1] = "--kokoro-tokens=" .. shq(dir .. "/tokens.txt")
+        parts[#parts + 1] = "--kokoro-voices=" .. shq(voices)
+        parts[#parts + 1] = "--kokoro-data-dir=" .. shq(dir .. "/espeak-ng-data")
+        if #lex > 0 then parts[#parts + 1] = "--kokoro-lexicon=" .. shq(table.concat(lex, ",")) end
+        parts[#parts + 1] = "--sid=" .. string.format("%d",
+            math.max(0, math.floor(tonumber(args.speaker) or v.sid or 0)))
     else
         parts[#parts + 1] = "--vits-model=" .. shq(model)
-        parts[#parts + 1] = "--vits-tokens=" .. shq(v.dir .. "/tokens.txt")
-        parts[#parts + 1] = "--vits-lexicon=" .. shq(v.dir .. "/lexicon.txt")
+        parts[#parts + 1] = "--vits-tokens=" .. shq(dir .. "/tokens.txt")
+        parts[#parts + 1] = "--vits-lexicon=" .. shq(dir .. "/lexicon.txt")
         if args.speaker then
             parts[#parts + 1] = "--sid=" .. string.format("%d", args.speaker)
         end
@@ -426,14 +556,14 @@ local function synth(args)
         voice = os.getenv("LITE_TTS_VOICE")
     end
     if not voice or voice == "" then
-        voice = has_cjk(text) and "zh-baker" or "en_US-lessac-medium"
+        voice = pick_default(sv, text)
     end
 
     local out, err, dt, engine
     if sv[voice] then
         out, err, dt, engine = synth_sherpa(args, voice, sv[voice])
     elseif voice == "auto" then
-        voice = has_cjk(text) and "zh-baker" or "en_US-lessac-medium"
+        voice = pick_default(sv, text)
         if sv[voice] then
             out, err, dt, engine = synth_sherpa(args, voice, sv[voice])
         else

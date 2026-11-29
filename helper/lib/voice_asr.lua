@@ -3,26 +3,85 @@
 --   LITE_WHISPER_QUANT 量化后缀，默认 q5_1（off/f16 = 全精度）
 --   LITE_ASR_BACKEND   固定 local，无其他取值
 -- 本机：whisper.cpp（CPU）
---   LITE_WHISPER_BIN   默认 ~/src/whisper.cpp/build/bin/whisper-cli
---   LITE_WHISPER_MODEL 目录，默认 ~/models/whisper（ggml-tiny/base/small.bin）
+--   LITE_WHISPER_BIN   默认按候选探测（~/src/whisper.cpp/build/bin、$LITE_HOME/bin、/opt/…）
+--   LITE_WHISPER_MODEL 目录，默认按候选探测（~/models/whisper、/data/models/whisper）
+-- SenseVoice.cpp CLI（本机有 /opt/SenseVoice.cpp，123 只有常驻 asrd）：
+--   SENSEVOICE_BIN / SENSEVOICE_MODEL 不设就按候选探测
 local function home() return os.getenv("HOME") or "/root" end
-
-local function bin_path()
-    local b = os.getenv("LITE_WHISPER_BIN")
-    if b and b ~= "" then return b end
-    return home() .. "/src/whisper.cpp/build/bin/whisper-cli"
-end
-
-local function model_dir()
-    local d = os.getenv("LITE_WHISPER_MODEL")
-    if d and d ~= "" then return (d:gsub("/+$", "")) end
-    return home() .. "/models/whisper"
-end
 
 local function exists(p)
     local f = io.open(p, "rb")
     if f then f:close(); return true end
     return false
+end
+
+-- 多路径候选：环境变量优先（设了就照用，不存在也照用，报错才指得到用户设的路径），
+-- 其余按顺序取第一个存在的。本机(/opt + /data/models)与 123($LITE_HOME + ~/models)
+-- 共用这份代码，不用谁去 export 一堆变量。
+local function pick(list)
+    for _, p in ipairs(list) do
+        if exists(p) then return p end
+    end
+    return list[1]
+end
+
+local function lite_home() return home() .. "/.local/share/lite" end
+
+local function bin_path()
+    local b = os.getenv("LITE_WHISPER_BIN")
+    if b and b ~= "" then return b end
+    return pick({
+        lite_home() .. "/bin/whisper-cli",
+        home() .. "/src/whisper.cpp/build/bin/whisper-cli",
+        "/opt/whisper.cpp/build/bin/whisper-cli",
+        "/usr/local/bin/whisper-cli",
+    })
+end
+
+local function model_dir()
+    local d = os.getenv("LITE_WHISPER_MODEL")
+    if d and d ~= "" then return (d:gsub("/+$", "")) end
+    return pick({
+        home() .. "/models/whisper",
+        lite_home() .. "/models/whisper",
+        "/data/models/whisper",
+    })
+end
+
+-- ---------- SenseVoice.cpp CLI（本机有，123 靠 asrd 常驻） ----------
+local function sv_bin()
+    local b = os.getenv("SENSEVOICE_BIN")
+    if b and b ~= "" then return b end
+    return pick({
+        "/opt/SenseVoice.cpp/bin/sense-voice-main",
+        lite_home() .. "/bin/sense-voice-main",
+        "/usr/local/bin/sense-voice-main",
+    })
+end
+
+local function sv_model()
+    local m = os.getenv("SENSEVOICE_MODEL")
+    if m and m ~= "" then return m end
+    return pick({
+        "/data/models/sense-voice-small-q4_k.gguf",
+        home() .. "/models/sensevoice/sense-voice-small-q4_k.gguf",
+        home() .. "/models/sensevoice/sense-voice-small.gguf",
+    })
+end
+
+-- sense-voice-main 的输出是 "[0.09-0.64] 文本" 每行一段，yue/en/zh 会带 <|zh|> 这类标签；
+-- 与 core/voice.lua:clean 同一套判据，这里只留够用的最小版。
+local function sv_clean(s)
+    local out = {}
+    for line in (s or ""):gmatch("[^\r\n]+") do
+        line = line:gsub("%[%d+%.%d+%-%d+%.%d+%]", " ")
+        line = line:gsub("<|[^>]-|>", " ")
+        line = line:gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+        if line ~= "" and not line:match("^[%p%s]+$") and line ~= "main:" then
+            out[#out + 1] = line
+        end
+    end
+    return table.concat(out, " ")
 end
 
 local function shq(s) return "'" .. tostring(s):gsub("'", "'\\''") .. "'" end
@@ -45,14 +104,14 @@ end
 
 local SCHEMA = {
     name = "asr",
-    description = "语音转文字，完全本机、无任何网络调用。有 asrd 常驻（SenseVoice）就先问它（1-2s 出字、中文更准），"
-        .. "没有则退回 whisper.cpp（CPU，8-10s）；lang=zh/en/auto；model=tiny/base/small/medium（仅 whisper 用）。",
+    description = "语音转文字，完全本机、无任何网络调用。三条后端按可用性自动挑：asrd 常驻（SenseVoice，1-2s、中文更准）"
+        .. " → SenseVoice.cpp CLI（本机 /opt，3s 音频约 0.7s） → whisper.cpp（CPU，8-10s）；lang=zh/en/auto。",
     parameters = {
         type = "object",
         properties = {
             path = { type = "string", description = "音频文件路径（wav/mp3/m4a/ogg，任意 ffmpeg/av 能解格式）" },
-            backend = { type = "string", enum = { "auto", "daemon", "local" },
-                description = "auto=有 asrd 常驻就先用 SenseVoice，否则 whisper.cpp；daemon/local 强制其中之一" },
+            backend = { type = "string", enum = { "auto", "daemon", "sensevoice", "local" },
+                description = "auto=按可用性挑（asrd → SenseVoice CLI → whisper）；daemon/sensevoice/local 强制其一" },
             model = { type = "string", enum = { "tiny", "base", "small", "medium" }, description = "仅本机用，默认 base" },
             lang = { type = "string", description = "语言代码 zh/en/ja…，默认 auto" },
             threads = { type = "number", description = "仅本机用：线程数，默认 4" },
@@ -170,6 +229,31 @@ local function local_transcribe(args, wav, tag)
     return nil, "本机识别为空 " .. tostring(err or "") .. (tail ~= "" and ("\n" .. tail) or "")
 end
 
+-- ---------- 本机 SenseVoice CLI（3 秒音频 0.7s，比 whisper 快一个量级） ----------
+-- 只在没有 asrd 常驻时用；参数形态见 core/voice.lua:asr_cmd(-ng = 纯 CPU)。
+local function sv_transcribe(args, wav)
+    local bin, model = sv_bin(), sv_model()
+    if not exists(bin) then return nil, "找不到 sense-voice-main（" .. bin .. "）" end
+    if not exists(model) then return nil, "找不到 SenseVoice 模型（" .. model .. "）" end
+    local lang = args.lang
+    if not lang or lang == "" then lang = os.getenv("SENSEVOICE_LANG") or "auto" end
+    local th = math.max(1, math.min(8, tonumber(args.threads) or 4))
+    -- sense-voice-main 会把 fbank_lfr_cmvn_feature.json 落在 cwd：先进 wav 所在的临时目录再跑，
+    -- 否则仓库/任意 cwd 里凭空多一个 46KB 未跟踪文件
+    local dir = (wav:match("^(.*)/[^/]*$") or ".")
+    -- stderr 全是模型加载日志（几十行），落文件；不用 run()：它在命令末尾追加 2>&1，会把日志并回 stdout
+    local errlog = dir .. "/sv.err.log"
+    local p = io.popen(string.format("cd %s && %s -m %s -f %s -l %s -t %d -ng 2>%s",
+        shq(dir), shq(bin), shq(model), shq(wav), shq(lang), th, shq(errlog)), "r")
+    if not p then return nil, "popen failed" end
+    local out = p:read("*a") or ""
+    local ok, how, code = p:close()
+    local text = sv_clean(out)
+    if text ~= "" then return text, "[SenseVoice.cpp]" end
+    return nil, "SenseVoice 识别为空 " .. (ok and "" or ("exit " .. tostring(code or how)))
+        .. "\n" .. tostring(out):sub(-300)
+end
+
 local function transcribe(args)
     local path = args.path
     if not path or path == "" then return "asr: 缺少 path" end
@@ -192,9 +276,23 @@ local function transcribe(args)
             return "asr: asrd 不可用 — " .. tostring(derr)
         end
     end
+    -- 没有常驻就先试 SenseVoice CLI（本机：/opt/SenseVoice.cpp），最后才 whisper
+    local svtry = (want ~= "local")
+    local sv_how
+    if svtry then
+        local t, h = sv_transcribe(args, wav)
+        if t then
+            os.remove(wav)
+            return t, h
+        end
+        sv_how = h
+    end
+    -- 语言给了 zh/en 等显式值时 whisper 才有意义；纯 auto 且 SenseVoice 已在，就不再兜底
     local text, how = local_transcribe(args, wav, tag)
     if text then return text, how end
-    return nil, tostring(how) .. (derr and ("；asrd: " .. tostring(derr)) or "")
+    return nil, tostring(how)
+        .. (sv_how and ("；SenseVoice: " .. tostring(sv_how)) or "")
+        .. (derr and ("；asrd: " .. tostring(derr)) or "")
 end
 
 -- 本文件是 helper/lib/ 里的共享实现（不是插件），插件入口统一在 helper/voice.lua。
