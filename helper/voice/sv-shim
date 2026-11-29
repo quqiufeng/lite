@@ -1,0 +1,89 @@
+#!/bin/bash
+# sv-shim — 冒充 SenseVoice CLI 接口的垫片（v2：接常驻 asrd）
+# 内置语音模式(lua/core/voice.lua)按 SenseVoice 的参数调用：
+#   <bin> -m <model> -f <wav> -l <lang> -t <threads> -ng
+# v1 是把参数翻译给 whisper-cli（每次重载模型，4 秒语音要 17 秒）。
+# v2 直接问 /run/asrd.sock 上的常驻 SenseVoice：模型只加载一次，纯推理 ~0.8×音频长。
+# asrd 不在时退化到一次性 sherpa-onnx-offline（能出字，只是慢 12 秒）。
+MODEL=""
+WAV=""
+LANG_ARG="auto"
+THREADS=2
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -m) MODEL="$2";   shift 2 ;;
+    -f) WAV="$2";     shift 2 ;;
+    -l) LANG_ARG="$2"; shift 2 ;;
+    -t) THREADS="$2";  shift 2 ;;
+    -ng|-np|-itn) shift ;;
+    *) shift ;;
+  esac
+done
+[ -n "$WAV" ] && [ -f "$WAV" ] || exit 1
+# 关键：asrd 在自己的 cwd 里解析路径，必须给绝对路径，否则 read_wave_failed
+# 会静默退到兜底路径（12s 加载），这正是之前"25 秒"的真凶
+WAV=$(readlink -f "$WAV")
+# loop 里 seg.N.pcm 与 seg.N.wav 同源；裸 pcm 直接喂给 asrd 可省掉一次 ffmpeg 转码
+RAWP="${WAV%.wav}.pcm"
+[ -f "$RAWP" ] && WAV="$RAWP"
+SOCK="${ASR_SOCK:-/run/asrd.sock}"
+D(){ [ -n "$SHIM_DEBUG" ] && printf '%s %s\n' "$(date +%s.%N)" "$*" >> /tmp/shim.log; return 0; }
+D "start wav=$WAV sock=$SOCK"
+
+reply=$(python3 - "$SOCK" "$WAV" <<'PY' 2>/dev/null
+import socket, sys
+sock, wav = sys.argv[1], sys.argv[2]
+try:
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(120)
+    s.connect(sock)
+    s.sendall((wav + "\n").encode())
+    buf = b""
+    while not buf.endswith(b"\n"):
+        b = s.recv(65536)
+        if not b:
+            break
+        buf += b
+    sys.stdout.write(buf.decode("utf-8", "replace").strip())
+except Exception:
+    sys.exit(1)
+PY
+)
+
+D "reply=${reply:0:40}"
+if [ -n "$reply" ]; then
+  printf '%s' "$reply" | python3 -c "
+import json,sys
+try:
+    d=json.loads(sys.stdin.read())
+except Exception:
+    sys.exit(1)
+if d.get('ok') and d.get('text','').strip():
+    print(d['text'].strip())
+else:
+    sys.exit(1)
+" && exit 0
+fi
+
+D "FALLBACK_TRIGGERED"
+# 兜底：asrd 没起（或超时）时走一次性二进制
+# 路径一律按 HOME 推（盒子 HOME=/root，本机是别的）；都能用环境变量覆盖。
+: "${HOME:=/root}"
+LITE_DATA="${LITE_HOME:-$HOME/.local/share/lite}"
+[ -n "$MODEL" ] || MODEL="${LITE_MODELS:-$HOME/models}/sensevoice/model.int8.onnx"
+TOK="$(dirname "$MODEL")/tokens.txt"
+BIN="${SHERPA_OFFLINE:-/tmp/sherpa-onnx-v2.0.3-linux-aarch64-shared-cpu/bin/sherpa-onnx-offline}"
+[ -x "$BIN" ] || exit 1
+export LD_LIBRARY_PATH="$LITE_DATA/lib/sherpa${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+D "fallback_bin_start"
+"$BIN" --tokens="$TOK" --sense-voice-model="$MODEL" --sense-voice-use-itn=true \
+       --num-threads="$THREADS" "$WAV" 2>/dev/null \
+  | python3 -c "
+import json,sys
+try:
+    d=json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+t=d.get('text','').strip()
+if t: print(t)
+" 2>/dev/null

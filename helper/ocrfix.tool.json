@@ -1,0 +1,1 @@
+{"name":"ocrfix","parameters":{"properties":{},"type":"object"},"description":"在 lite 进程内清掉 ffi.ocr 的模块缓存与 Tools 实例上的 ocr_module 句柄，使磁盘上的新代码生效（无需重启进程）"}

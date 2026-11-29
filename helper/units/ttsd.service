@@ -1,0 +1,27 @@
+# ttsd — 常驻 TTS 守护（sherpa-onnx Matcha zh-baker，unix socket /run/ttsd.sock）
+#
+# 部署：sudo cp helper/units/ttsd.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now ttsd
+# 路径用 systemd 说明符 %h（服务用户的家目录），不写死 /root；换机器/换用户都能直接用。
+# 客户端：helper/ttssrc/ttscli.py（tts.lua 自动按 helper/ 定位，可用 LITE_TTSCLI 覆盖）。
+[Unit]
+Description=ttsd resident TTS (sherpa-onnx Matcha zh-baker)
+After=network.target
+
+[Service]
+Type=simple
+#User=root
+Environment=LITE_HOME=%h/.local/share/lite
+Environment=LD_LIBRARY_PATH=%h/.local/share/lite/lib/sherpa
+Environment=TTSD_ACOUSTIC=%h/models/sherpa/matcha-icefall-zh-baker/model-steps-3.onnx
+Environment=TTSD_VOCODER=%h/models/sherpa/vocos-22khz-univ.onnx
+Environment=TTSD_LEXICON=%h/models/sherpa/matcha-icefall-zh-baker/lexicon.txt
+Environment=TTSD_TOKENS=%h/models/sherpa/matcha-icefall-zh-baker/tokens.txt
+Environment=TTSD_SOCK=/run/ttsd.sock
+Environment=TTSD_THREADS=4
+ExecStart=%h/.local/share/lite/bin/ttsd
+Restart=always
+RestartSec=3
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

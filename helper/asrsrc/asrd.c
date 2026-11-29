@@ -1,0 +1,312 @@
+// asrd -- 常驻 ASR 服务：SenseVoice int8 模型只加载一次，之后每句仅推理。
+// 动机：sherpa-onnx-offline 每次进程启动要 ~12s（906M/int8 239M 的 ONNX 初始化），
+//       而实测推理 RTF 仅 0.78/线程2 —— 每次重载模型等于把 4 秒语音拖成 15 秒。
+// 协议（unix socket，一行一条，一行回一条 JSON）：
+//   <wav 路径>   -> {"ok":1,"text":"请帮我记一下，明天下午3点开项目评审会。","ms":3120}
+//   PING         -> PONG
+//   QUIT         -> 退出
+// 环境变量：ASR_MODEL / ASR_TOKENS / ASR_THREADS / ASR_SOCK / ASR_LANG / ASR_ITN
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <time.h>
+#include <math.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/stat.h>
+#include "c-api.h"
+
+#define MAXLINE 4096
+
+static const SherpaOnnxOfflineRecognizer *g_rec = NULL;
+
+// ---- 流式（online）通道 ----------------------------------------------
+// 动机：离线 SenseVoice 必须等整段说完才能算（RTF≈0.95，4s 语音要 3.4s）；
+//       流式 zipformer-14M RTF≈0.27 且能边收边解，说话期间就把字算完了，
+//       尾静音一判定就能立刻出结果，延迟只剩"等尾静音"的时间。
+// 协议：SBEGIN -> SA <裸pcm路径> -> SA ... -> SF
+static double now_ms(void);
+static void json_esc(const char *src, char *dst, size_t cap);
+static float *read_raw_pcm(const char *path, int32_t *out_n);
+static const SherpaOnnxOnlineRecognizer *g_onl = NULL;
+static const SherpaOnnxOnlineStream *g_ost = NULL;
+static char g_otext[8192];
+
+static int online_init(void) {
+  const char *enc = getenv("ASR_ONLINE_ENC");
+  const char *dec = getenv("ASR_ONLINE_DEC");
+  const char *joi = getenv("ASR_ONLINE_JOIN");
+  const char *tok = getenv("ASR_ONLINE_TOKENS");
+  const char *thr = getenv("ASR_ONLINE_THREADS");
+  if (!enc || !dec || !joi || !tok) return -1;
+  SherpaOnnxOnlineRecognizerConfig cfg;
+  memset(&cfg, 0, sizeof cfg);
+  cfg.feat_config.sample_rate = 16000;
+  cfg.feat_config.feature_dim = 80;
+  cfg.model_config.transducer.encoder = enc;
+  cfg.model_config.transducer.decoder = dec;
+  cfg.model_config.transducer.joiner = joi;
+  cfg.model_config.tokens = tok;
+  cfg.model_config.num_threads = thr ? atoi(thr) : 2;
+  cfg.model_config.provider = "cpu";
+  cfg.decoding_method = "greedy_search";
+  cfg.max_active_paths = 4;
+  cfg.enable_endpoint = 0;
+  double t0 = now_ms();
+  g_onl = SherpaOnnxCreateOnlineRecognizer(&cfg);
+  if (!g_onl) return -1;
+  fprintf(stderr, "asrd: online=on load=%.0fms threads=%d\n",
+          now_ms() - t0, cfg.model_config.num_threads);
+  return 0;
+}
+
+static void online_reset(void) {
+  if (g_ost) { SherpaOnnxDestroyOnlineStream(g_ost); g_ost = NULL; }
+  g_otext[0] = 0;
+}
+
+// 追加一块裸 s16le 16k 单声道 pcm 并解到底，返回当前假设
+static int online_accept(const char *path, char *out, size_t cap, double *ms) {
+  if (!g_onl) return -1;
+  int32_t n = 0;
+  float *pcm = read_raw_pcm(path, &n);
+  if (!pcm || n <= 0) { if (pcm) free(pcm); return -1; }
+  if (!g_ost) g_ost = SherpaOnnxCreateOnlineStream(g_onl);
+  double t0 = now_ms();
+  SherpaOnnxOnlineStreamAcceptWaveform(g_ost, 16000, pcm, n);
+  free(pcm);
+  while (SherpaOnnxIsOnlineStreamReady(g_onl, g_ost))
+    SherpaOnnxDecodeOnlineStream(g_onl, g_ost);
+  const SherpaOnnxOnlineRecognizerResult *r = SherpaOnnxGetOnlineStreamResult(g_onl, g_ost);
+  *ms = now_ms() - t0;
+  if (r && r->text) { json_esc(r->text, g_otext, sizeof g_otext); json_esc(r->text, out, cap); }
+  else out[0] = 0;
+  if (r) SherpaOnnxDestroyOnlineRecognizerResult(r);
+  return 0;
+}
+
+static double now_ms(void) {
+  struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+
+static void json_esc(const char *src, char *dst, size_t cap) {
+  size_t j = 0;
+  for (size_t i = 0; src[i] && j + 8 < cap; i++) {
+    unsigned char c = (unsigned char)src[i];
+    if (c == '"' || c == '\\') { dst[j++] = '\\'; dst[j++] = (char)c; }
+    else if (c == '\n') { dst[j++] = '\\'; dst[j++] = 'n'; }
+    else if (c == '\r') { dst[j++] = '\\'; dst[j++] = 'r'; }
+    else if (c == '\t') { dst[j++] = '\\'; dst[j++] = 't'; }
+    else if (c < 0x20) { j += (size_t)snprintf(dst + j, cap - j, "\\u%04x", c); }
+    else dst[j++] = (char)c;
+  }
+  dst[j] = 0;
+}
+
+// 识别一个 wav 文件；返回 0 成功
+// 掐掉首尾静音：分段器收尾时必然带 1.5s 尾静音（等 TAIL 判定），
+// 送进模型等于白算 1.5s×RTF≈1.2s；这里按 20ms 窗 RMS 找首尾有声点。
+static int32_t trim_silence(const float *in, int32_t n, int32_t *off) {
+  const int32_t W = 320;            // 20ms @16k
+  const float THR = 0.006f;         // ≈ -44 dBFS
+  int32_t frames = n / W;
+  int32_t first = -1, last = -1;
+  for (int32_t k = 0; k < frames; k++) {
+    double s = 0.0;
+    const float *p = in + (int32_t)k * W;
+    for (int32_t i = 0; i < W; i++) s += (double)p[i] * p[i];
+    if (sqrt(s / W) >= THR) { if (first < 0) first = k; last = k; }
+  }
+  if (first < 0) { *off = 0; return n; }         // 全静音：原样交给模型（出空串）
+  int32_t a = (int32_t)(first - 5) * W; if (a < 0) a = 0;          // 留 100ms 余量
+  int32_t b = (int32_t)(last + 6) * W;  if (b > n) b = n;
+  *off = a;
+  return b - a;
+}
+
+// 读裸 s16le 16k mono，转 float（省掉调用方 ffmpeg 转 wav 的 0.8s）
+static float *read_raw_pcm(const char *path, int32_t *out_n) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return NULL;
+  fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+  if (sz < 2) { fclose(f); return NULL; }
+  int32_t n = (int32_t)(sz / 2);
+  short *buf = malloc((size_t)n * sizeof(short));
+  if (!buf) { fclose(f); return NULL; }
+  size_t rd = fread(buf, 2, (size_t)n, f);
+  fclose(f);
+  n = (int32_t)rd;
+  float *fl = malloc((size_t)n * sizeof(float));
+  if (!fl) { free(buf); return NULL; }
+  for (int32_t i = 0; i < n; i++) fl[i] = (float)buf[i] / 32768.0f;
+  free(buf);
+  *out_n = n;
+  return fl;
+}
+
+static int recognize(const char *wav, char *out, size_t cap, double *ms) {
+  size_t plen = strlen(wav);
+  if (plen > 4 && strcmp(wav + plen - 4, ".pcm") == 0) {
+    int32_t n = 0;
+    float *pcm = read_raw_pcm(wav, &n);
+    if (!pcm || n <= 0) { if (pcm) free(pcm); return -1; }
+    int32_t off = 0;
+    int32_t m = trim_silence(pcm, n, &off);
+    double t0 = now_ms();
+    const SherpaOnnxOfflineStream *s = SherpaOnnxCreateOfflineStream(g_rec);
+    SherpaOnnxAcceptWaveformOffline(s, 16000, pcm + off, m);
+    SherpaOnnxDecodeOfflineStream(g_rec, s);
+    const SherpaOnnxOfflineRecognizerResult *r = SherpaOnnxGetOfflineStreamResult(s);
+    *ms = now_ms() - t0;
+    if (r && r->text) json_esc(r->text, out, cap); else out[0] = 0;
+    SherpaOnnxDestroyOfflineRecognizerResult(r);
+    SherpaOnnxDestroyOfflineStream(s);
+    free(pcm);
+    return 0;
+  }
+  const SherpaOnnxWave *wave = SherpaOnnxReadWave(wav);
+  if (!wave || !wave->samples || wave->num_samples <= 0) {
+    if (wave) SherpaOnnxFreeWave(wave);
+    return -1;
+  }
+  const float *samples = wave->samples;
+  int32_t n = wave->num_samples, sr = wave->sample_rate;
+
+  int32_t off = 0;
+  int32_t m = trim_silence(samples, n, &off);
+  double t0 = now_ms();
+  const SherpaOnnxOfflineStream *s = SherpaOnnxCreateOfflineStream(g_rec);
+  SherpaOnnxAcceptWaveformOffline(s, sr, samples + off, m);
+  SherpaOnnxDecodeOfflineStream(g_rec, s);
+  const SherpaOnnxOfflineRecognizerResult *r = SherpaOnnxGetOfflineStreamResult(s);
+  *ms = now_ms() - t0;
+
+  if (r && r->text) json_esc(r->text, out, cap);
+  else out[0] = 0;
+
+  SherpaOnnxDestroyOfflineRecognizerResult(r);
+  SherpaOnnxDestroyOfflineStream(s);
+  SherpaOnnxFreeWave(wave);
+  return 0;
+}
+
+static void handle(char *line, char *resp, size_t cap) {
+  while (*line == ' ' || *line == '\t') line++;
+  size_t L = strlen(line);
+  while (L && (line[L-1] == '\n' || line[L-1] == '\r' || line[L-1] == ' ')) line[--L] = 0;
+  if (L == 0) { snprintf(resp, cap, "{\"ok\":0,\"err\":\"empty\"}"); return; }
+  if (strcmp(line, "PING") == 0) { snprintf(resp, cap, "PONG"); return; }
+  if (strcmp(line, "QUIT") == 0) { snprintf(resp, cap, "BYE"); return; }
+
+  // ---- 流式通道 ----
+  if (strcmp(line, "SBEGIN") == 0) {
+    if (!g_onl) { snprintf(resp, cap, "{\"ok\":0,\"err\":\"online_off\"}"); return; }
+    online_reset();
+    g_ost = SherpaOnnxCreateOnlineStream(g_onl);
+    snprintf(resp, cap, "{\"ok\":1}");
+    return;
+  }
+  if (strcmp(line, "SR") == 0) { online_reset(); snprintf(resp, cap, "{\"ok\":1}"); return; }
+  if (strncmp(line, "SA ", 3) == 0) {
+    char text[8192]; double ms = 0;
+    if (online_accept(line + 3, text, sizeof text, &ms) != 0) {
+      snprintf(resp, cap, "{\"ok\":0,\"err\":\"online_failed\"}");
+      return;
+    }
+    snprintf(resp, cap, "{\"ok\":1,\"text\":\"%s\",\"ms\":%d}", text, (int)(ms + 0.5));
+    return;
+  }
+  if (strcmp(line, "SF") == 0) {
+    if (!g_onl || !g_ost) { snprintf(resp, cap, "{\"ok\":0,\"err\":\"no_stream\"}"); return; }
+    double t0 = now_ms();
+    SherpaOnnxOnlineStreamInputFinished(g_ost);
+    while (SherpaOnnxIsOnlineStreamReady(g_onl, g_ost))
+      SherpaOnnxDecodeOnlineStream(g_onl, g_ost);
+    const SherpaOnnxOnlineRecognizerResult *r = SherpaOnnxGetOnlineStreamResult(g_onl, g_ost);
+    char text[8192];
+    if (r && r->text) json_esc(r->text, text, sizeof text); else text[0] = 0;
+    double ms = now_ms() - t0;
+    if (r) SherpaOnnxDestroyOnlineRecognizerResult(r);
+    online_reset();
+    snprintf(resp, cap, "{\"ok\":1,\"text\":\"%s\",\"ms\":%d}", text, (int)(ms + 0.5));
+    return;
+  }
+
+  char text[8192]; double ms = 0;
+  if (recognize(line, text, sizeof text, &ms) != 0) {
+    snprintf(resp, cap, "{\"ok\":0,\"err\":\"read_wave_failed\"}");
+    return;
+  }
+  // 文本里可能含引号（已转义），直接拼
+  snprintf(resp, cap, "{\"ok\":1,\"text\":\"%s\",\"ms\":%d}", text, (int)(ms + 0.5));
+}
+
+int main(void) {
+  const char *model = getenv("ASR_MODEL");
+  const char *tokens = getenv("ASR_TOKENS");
+  const char *sockpath = getenv("ASR_SOCK");
+  const char *lang = getenv("ASR_LANG");
+  const char *itn = getenv("ASR_ITN");
+  const char *thr = getenv("ASR_THREADS");
+  if (!model) model = "/root/models/sensevoice/model.int8.onnx";
+  if (!tokens) tokens = "/root/models/sensevoice/tokens.txt";
+  if (!sockpath) sockpath = "/run/asrd.sock";
+  if (!lang) lang = "auto";
+
+  signal(SIGPIPE, SIG_IGN);
+
+  SherpaOnnxOfflineRecognizerConfig cfg;
+  memset(&cfg, 0, sizeof cfg);
+  cfg.feat_config.sample_rate = 16000;
+  cfg.feat_config.feature_dim = 80;
+  cfg.model_config.sense_voice.model = model;
+  cfg.model_config.sense_voice.language = lang;
+  cfg.model_config.sense_voice.use_itn = (itn && atoi(itn) == 0) ? 0 : 1;
+  cfg.model_config.tokens = tokens;
+  cfg.model_config.num_threads = thr ? atoi(thr) : 2;
+  cfg.model_config.provider = "cpu";
+  cfg.decoding_method = "greedy_search";
+  cfg.max_active_paths = 4;
+
+  double t0 = now_ms();
+  g_rec = SherpaOnnxCreateOfflineRecognizer(&cfg);
+  if (!g_rec) { fprintf(stderr, "asrd: create recognizer failed\n"); return 1; }
+  fprintf(stderr, "asrd: model=%s threads=%d lang=%s itn=%d load=%.0fms\n",
+          model, cfg.model_config.num_threads, lang, cfg.model_config.sense_voice.use_itn,
+          now_ms() - t0);
+
+  online_init();
+
+  unlink(sockpath);
+  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) { perror("socket"); return 1; }
+  struct sockaddr_un addr; memset(&addr, 0, sizeof addr);
+  addr.sun_family = AF_UNIX;
+  snprintf(addr.sun_path, sizeof addr.sun_path, "%s", sockpath);
+  if (bind(fd, (struct sockaddr *)&addr, sizeof addr) < 0) { perror("bind"); return 1; }
+  chmod(sockpath, 0666);
+  if (listen(fd, 8) < 0) { perror("listen"); return 1; }
+  fprintf(stderr, "asrd: listening on %s\n", sockpath);
+
+  for (;;) {
+    int c = accept(fd, NULL, NULL);
+    if (c < 0) continue;
+    FILE *f = fdopen(c, "r+");
+    if (!f) { close(c); continue; }
+    char line[MAXLINE], resp[16384];
+    while (fgets(line, sizeof line, f)) {
+      handle(line, resp, sizeof resp);
+      fprintf(f, "%s\n", resp);
+      fflush(f);
+      if (strcmp(resp, "BYE") == 0) { fclose(f); goto done; }
+    }
+    fclose(f);
+  }
+done:
+  SherpaOnnxDestroyOfflineRecognizer(g_rec);
+  unlink(sockpath);
+  return 0;
+}

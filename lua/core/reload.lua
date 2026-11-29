@@ -6,6 +6,8 @@ local MODULES = {
     "core.prompt",
     "ffi.image",
     "ffi.magick",
+    -- ffi.ocr 也一并重载：它的 daemon 连接层里有 cdef/ffi.cast，改完不必换进程。
+    "ffi.ocr",
 }
 
 function M.lua(agent, ctx)
@@ -22,6 +24,9 @@ function M.lua(agent, ctx)
             end
             agent.tools.image_native = nil
             agent.tools.image_backend = nil
+            -- ffi.ocr 的句柄钉在实例字段上（tools.lua 的 self.ocr_module），
+            -- 只清 package.loaded 不够，不清它 /reload 后仍是旧模块。
+            agent.tools.ocr_module = nil
         end
         -- 工具清单和 schema 字符数是 memo 的：不在这里作废，热重载完预算仍按旧名单算，
         -- 且 helper 增删也看不出条数变化（agent.lua:reset_tool_memo）。

@@ -3,6 +3,7 @@ local ffi = require("ffi")
 local cjson = require("cjson")
 local Text = require("core.text")
 
+
 ffi.cdef[[
 typedef struct ocr_simple_t ocr_simple_t;
 ocr_simple_t *ocr_simple_create(const char *det, const char *rec, const char *dict);
@@ -259,7 +260,74 @@ function M.ready()
     handle = res
     return true
 end
+-- 常驻 daemon（ocrd.service，unix socket /run/ocrd.sock）。
+-- 进程内 handle 只对「同一个长命进程里反复 OCR」有效；而 lite -e 一次性调用、
+-- 看门狗脚本、box 远端脚本每次都新起进程，白付 ~1.3s 模型加载。
+-- daemon 把模型钉在内存里，单次请求 3.55s（一次性 4.87s）。连不上就静默回退。
+local SOCK = env("LITE_OCR_SOCK") or "/run/ocrd.sock"
+
+-- lite 主进程里 connect 可能已被别处 cdef 成 sockaddr_in（插件/HTTP 库），
+-- 直接再声明 struct sockaddr_un 会撞签名。所以：
+--   1) pcall 补声明，已存在就算了（同名函数重声明不同签名会抛，吞掉即可）；
+--   2) 调用点统一 cast 成我们要的签名，绕开类型检查。
+-- 结构体用私有名 lite_sun，避免和任何已有 sockaddr_un 冲突。
+pcall(ffi.cdef, [[
+struct lite_sun { unsigned short sun_family; char sun_path[108]; };
+]])
+pcall(ffi.cdef, [[
+int socket(int domain, int type, int protocol);
+long send(int fd, const void *buf, unsigned long len, int flags);
+long recv(int fd, void *buf, unsigned long len, int flags);
+int connect(int fd, const void *addr, unsigned int addrlen);
+]])
+
+local AF_UNIX, SOCK_STREAM = 1, 1
+local c_socket, c_connect, c_send, c_recv
+do
+    local ok = pcall(function()
+        c_socket  = ffi.cast("int (*)(int,int,int)", ffi.C.socket)
+        c_connect = ffi.cast("int (*)(int,const void*,unsigned int)", ffi.C.connect)
+        c_send    = ffi.cast("long (*)(int,const void*,unsigned long,int)", ffi.C.send)
+        c_recv    = ffi.cast("long (*)(int,void*,unsigned long,int)", ffi.C.recv)
+    end)
+    if not ok then c_socket, c_connect, c_send, c_recv = nil end
+end
+
+local function daemon_call(path)
+    if env("LITE_OCR_DAEMON") == "0" then return nil end
+    if not c_socket then return nil end
+    local fd = c_socket(AF_UNIX, SOCK_STREAM, 0)
+    if fd < 0 then return nil end
+    local addr = ffi.new("struct lite_sun")
+    addr.sun_family = AF_UNIX
+    ffi.copy(addr.sun_path, SOCK)
+    if c_connect(fd, addr, ffi.sizeof(addr)) ~= 0 then
+        ffi.C.close(fd)
+        return nil                                    -- 没起 daemon：正常回退
+    end
+    local req = path .. "\n"
+    if c_send(fd, req, #req, 0) < 0 then ffi.C.close(fd); return nil end
+    local buf = ffi.new("char[?]", 65536)
+    local chunks, total = {}, 0
+    while total < 4194304 do                         -- 4MB 上限，防跑飞
+        local n = c_recv(fd, buf, 65536, 0)
+        if n <= 0 then break end
+        local s = ffi.string(buf, n)
+        chunks[#chunks + 1] = s
+        total = total + n
+        if s:sub(-1) == "\n" then break end
+    end
+    ffi.C.close(fd)
+    local out = table.concat(chunks)
+    if out == "" then return nil end
+    out = out:gsub("\n$", "")
+    if out:sub(1, 1) == "\1" then return nil end      -- daemon 报错
+    return out
+end
+
 function M.raw(path)
+    local via_sock = daemon_call(path)
+    if via_sock then return via_sock end
     local ready, err = M.ready()
     if not ready then return nil, err end
     local ptr = lib.ocr_simple_run(handle, path)

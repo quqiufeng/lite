@@ -77,3 +77,15 @@ third_party/ocr/lib/libonnxruntime*
 # （上面全局 `*.so` 忽略，这里给 helper/ 开口子。）
 !helper/*.so
 
+
+# helper/ 的本地 C 组件（voice/OCR 常驻服务）源码在仓库，二进制不进：
+# 一律由 helper/build.sh 编到 $LITE_HOME/{bin,lib}，编错就地编出来的也挡住
+# （踩过：把盒子上编的 aarch64 二进制混进来，x86 机器上 ld 直接报架构错）。
+/helper/asrsrc/asrd
+/helper/asrsrc/asrctl
+/helper/asrsrc/lite-rms
+/helper/asrsrc/onlinetest
+/helper/ttssrc/ttsd
+/helper/ocrsrc/ocrd
+/helper/ocrsrc/bench
+/helper/ocrsrc/libocr_simple.so

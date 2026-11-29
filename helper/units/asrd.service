@@ -1,0 +1,34 @@
+# asrd — 常驻 SenseVoice 识别守护（unix socket /run/asrd.sock）
+#
+# 部署：sudo cp helper/units/asrd.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now asrd
+# 路径全部用 systemd 说明符 %h（服务用户的家目录，root → /root），所以本机能跑、盒子也能跑，
+# 不再写死 /root。装在别的用户下就把 User= 那行打开。
+# 验证：systemctl status asrd；printf '' | nc -U /run/asrd.sock 或直接跑 helper/voice/sv-shim。
+[Unit]
+Description=asrd - resident SenseVoice ASR daemon (unix socket /run/asrd.sock)
+After=local-fs.target
+
+[Service]
+Type=simple
+#User=root
+Environment=LITE_HOME=%h/.local/share/lite
+Environment=LD_LIBRARY_PATH=%h/.local/share/lite/lib/sherpa
+Environment=ASR_MODEL=%h/models/sensevoice/model.int8.onnx
+Environment=ASR_TOKENS=%h/models/sensevoice/tokens.txt
+Environment=ASR_THREADS=2
+Environment=ASR_LANG=auto
+Environment=ASR_ITN=1
+Environment=ASR_SOCK=/run/asrd.sock
+Environment=ASR_ONLINE_ENC=%h/models/stream/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23/encoder-epoch-99-avg-1.int8.onnx
+Environment=ASR_ONLINE_DEC=%h/models/stream/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23/decoder-epoch-99-avg-1.int8.onnx
+Environment=ASR_ONLINE_JOIN=%h/models/stream/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23/joiner-epoch-99-avg-1.int8.onnx
+Environment=ASR_ONLINE_TOKENS=%h/models/stream/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23/tokens.txt
+Environment=ASR_ONLINE_THREADS=2
+ExecStart=%h/.local/share/lite/bin/asrd
+Restart=always
+RestartSec=2
+Nice=-5
+IOSchedulingClass=best-effort
+
+[Install]
+WantedBy=multi-user.target
