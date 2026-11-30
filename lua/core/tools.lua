@@ -1809,25 +1809,89 @@ function M:write(path, content, append)
     return string.format("%s %d bytes to %s", how, #(content or ""), abs)
 end
 
+-- old 里只有 \n、文件是 CRLF 时字面 find 必失败（needle 中间缺 \r）。
+-- 只在整段失配后按变形重试一次；缩进/tab 一律不猜，那属于调用方要把 old 写准。
+local function crlf_variant(old)
+    if not old:find("\n", 1, true) then return nil end
+    local v = old:gsub("\r\n", "\n"):gsub("\n", "\r\n")
+    if v ~= old then return v end
+    return nil
+end
+
+-- 失配时给一条能落地的线索：拿 old 首个非空行做字面子串扫，报「最近在第 N 行」。
+-- 只报位置不做模糊替换——自动挑一处「差不多」的地方改，比报错危险得多。
+local function nearest_line(s, old)
+    local needle
+    for line in (old .. "\n"):gmatch("([^\n]*)\n") do
+        line = line:gsub("\r$", "")
+        if line:find("%S") then needle = line:match("^[ \t]*(.-)[ \t]*$"); break end
+    end
+    if not needle or needle == "" then return nil end
+    local n, from = 0, 1
+    while true do
+        local nl = s:find("\n", from, true)
+        local line = s:sub(from, (nl or #s + 1) - 1)
+        n = n + 1
+        if line:find(needle, 1, true) then
+            return string.format("nearest line %d: %s", n, (line:gsub("^%s+", ""):sub(1, 80)))
+        end
+        if not nl then return nil end
+        from = nl + 1
+    end
+end
+
+-- 同目录 tmp + rename：旧实现 wb 直覆，进程被杀/磁盘满就地把文件截断成半截。
+-- chmod --reference 沿用原 mode，否则 0755 的脚本被编辑一次就悄悄降成 0644。
+local function write_atomic(abs, content)
+    local tmp = abs .. ".lite-tmp"
+    local f, err = io.open(tmp, "wb")
+    if not f then return nil, err end
+    local ok = f:write(content)
+    f:close()
+    if not ok then os.remove(tmp); return nil, "write failed" end
+    os.execute("chmod --reference=" .. shq(abs) .. " " .. shq(tmp) .. " 2>/dev/null")
+    local rok, rerr = os.rename(tmp, abs)
+    if not rok then os.remove(tmp); return nil, "rename failed: " .. tostring(rerr) end
+    return true
+end
+
 function M:edit(path, old, new)
     local abs, err = self:resolve(path)
     if not abs then return "error: " .. err end
+    if old == nil or old == "" then return "error: empty old text" end
+    -- new 必须是显式字符串。缺字段曾被当成 ""，一次参数名写错就把整块静默删掉。
+    if new == nil then
+        return "error: missing `new` (pass new=\"\" on purpose to delete the matched text)"
+    end
     local s, rerr = read_file(abs)
     if not s then return "error: " .. rerr end
-    if not old or old == "" then return "error: empty old text" end
-    local i = s:find(old, 1, true)
-    if not i then return "error: old text not found in " .. abs end
+
+    local needle, i = old, s:find(old, 1, true)
+    local note = ""
+    if not i then
+        local crlf = crlf_variant(old)
+        if crlf then
+            i = s:find(crlf, 1, true)
+            if i then needle, note = crlf, " (matched CRLF)" end
+        end
+    end
+    if not i then
+        local near = nearest_line(s, old)
+        return "error: old text not found in " .. abs
+            .. (near and (" (" .. near .. ")") or "")
+    end
+
+    -- CRLF 命中时 new 也补成 CRLF，否则一份文件被编辑几次就成混行尾（git diff 全长红）。
+    if note ~= "" then new = new:gsub("\r\n", "\n"):gsub("\n", "\r\n") end
 
     local before = s
-    s = before:sub(1, i - 1) .. (new or "") .. before:sub(i + #old)
-    local f, oerr = io.open(abs, "wb")
-    if not f then return "error: " .. tostring(oerr) end
-    f:write(s)
-    f:close()
+    s = before:sub(1, i - 1) .. new .. before:sub(i + #needle)
+    local wok, werr = write_atomic(abs, s)
+    if not wok then return "error: " .. tostring(werr) end
 
     local root = normalize(self.cwd):gsub("/+$", "")
-    local diff = make_edit_diff(root, abs, before, i, old, new or "")
-    return "edited " .. abs .. "\n" .. diff
+    local diff = make_edit_diff(root, abs, before, i, needle, new)
+    return "edited " .. abs .. note .. "\n" .. diff
 end
 
 -- 工具失败时把「原发参数」和「schema 必填项」一起回传，模型照着补就行，不用猜。

@@ -561,6 +561,38 @@ do
         check(ef[1].additions == 1 and ef[1].deletions == 1, "tools edit diff counts")
     end
     check(t:execute("read", { path = "a.txt" }):find("lite", 1, true) ~= nil, "tools edit read")
+    -- edit 边界：缺 new 不许静默删块（一次参数名写错就把整块清空）、多行替换、
+    -- CRLF 兜底、失配给行号线索、tmp+rename 不改文件 mode。
+    local function slurp(p)
+        local f = io.open(dir .. "/" .. p, "rb")
+        if not f then return nil end
+        local s = f:read("*a")
+        f:close()
+        return s
+    end
+    local mn = t:execute("edit", { path = "a.txt", old = "lite" })
+    check(mn:find("missing `new`", 1, true) ~= nil, "tools edit missing new rejected")
+    check(slurp("a.txt") == "hello\nlite\ntail\n", "tools edit missing new leaves file alone")
+    t:execute("write", { path = "m.txt", content = "l1\nl2\nl3\n" })
+    local mle = t:execute("edit", { path = "m.txt", old = "l1\nl2", new = "x1\nx2\nx3" })
+    check(mle:find("edited", 1, true) ~= nil, "tools edit multiline")
+    check(slurp("m.txt") == "x1\nx2\nx3\nl3\n", "tools edit multiline applied")
+    t:execute("write", { path = "crlf.txt", content = "w1\r\nw2\r\nw3\r\n" })
+    local ce = t:execute("edit", { path = "crlf.txt", old = "w1\nw2", new = "A\nB" })
+    check(ce:find("matched CRLF", 1, true) ~= nil, "tools edit crlf fallback")
+    check(slurp("crlf.txt") == "A\r\nB\r\nw3\r\n", "tools edit crlf keeps line endings")
+    local near = t:execute("edit", { path = "m.txt", old = "x1\nzzz", new = "q" })
+    check(near:find("nearest line 1", 1, true) ~= nil, "tools edit near-miss hint")
+    t:execute("write", { path = "run.sh", content = "#!/bin/sh\necho hi\n" })
+    os.execute("chmod 755 " .. shq(dir .. "/run.sh"))
+    t:execute("edit", { path = "run.sh", old = "hi", new = "HI" })
+    local st = io.popen("stat -c %a " .. shq(dir .. "/run.sh"))
+    check(st:read("*l") == "755", "tools edit keeps file mode")
+    st:close()
+    check(slurp("run.sh") == "#!/bin/sh\necho HI\n", "tools edit script content")
+    check(not t:execute("edit", { path = "run.sh", old = "HI", new = "" })
+        :find(".lite-tmp", 1, true), "tools edit leaves no tmp file")
+    check(slurp("run.sh.lite-tmp") == nil, "tools edit tmp cleaned up")
     check(t:execute("bash", { command = "printf hi" }) == "hi", "tools bash")
     check(t:execute("bash", { command = "luajit -e 'print(6*7)'" }):find("42", 1, true) ~= nil,
         "tools bundled luajit")
