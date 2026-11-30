@@ -90,3 +90,11 @@ ln -sf "$APP/tools/lite-lua" "$BIN/lite-lua"
 echo "installed: $BIN/lite"
 echo "config:    ~/.config/lite/config.lua (not touched)"
 echo "note:      已在运行的 lite 仍用旧代码，需退出重启才生效"
+# 常驻守护（asrd/ttsd/ocrd）的 unit **不进包也绝不自动改 /etc/systemd/system**
+# （§18：改了要人确认）。但漏掉这一步的后果是「装了 lite、语音/OCR 却永远不可用」，
+# 且 status 一句话看不出来——装完顺手把话讲到，别让人自己想起来。
+if [ -d "$APP/helper/units" ] && ls "$APP/helper/units"/*.service >/dev/null 2>&1; then
+    echo "units:     语音/OCR 守护需手动装（不装 = asrd/ttsd/ocrd 不会自启）："
+    echo "             sudo cp $APP/helper/units/*.service /etc/systemd/system/"
+    echo "             sudo systemctl daemon-reload && sudo systemctl enable --now asrd ttsd ocrd"
+fi

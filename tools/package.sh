@@ -272,6 +272,36 @@ if [ -f "$ROOT/helper/asrsrc/asrd.c" ] && [ -f "$ROOT/helper/ocrsrc/ocrd.c" ]; t
                     echo "package: 不带 libonnxruntime（34MB）；要自足打包就 LITE_DIST_WITH_ORT=1"
                 fi
             fi
+            # 运行库自检：这些二进制的 NEEDED 必须真的躺在包里。
+            # 踩过一次：LITE_DIST_WITH_ORT 默认 0 把 libonnxruntime 剪了，二进制照样
+            # NEEDED 它，包「看起来成功」，装到盒子上 asrd/ttsd/ocrd 全 exit-code 重启
+            # （日志只有 version 'VERS_1.28.2' not found）。交叉包直接判失败，
+            # 别让一个必须靠目标机预装的库悄悄漏出去。
+            if command -v readelf >/dev/null 2>&1; then
+                _miss=""
+                for _t in $_vtargets; do
+                    _f="$DIST/bin/$_t"
+                    [ "$_t" = "libocr_simple" ] && _f="$DIST/lib/libocr_simple.so"
+                    [ -f "$_f" ] || continue
+                    while read -r _lib; do
+                        [ -n "$_lib" ] || continue
+                        case "$_lib" in
+                            libc.so*|libm.so*|libdl.so*|libpthread.so*|librt.so*|\
+                            ld-linux*|libgcc_s.so*|libstdc++.so*) continue ;;
+                        esac
+                        if [ ! -e "$DIST/lib/$_lib" ] && [ ! -e "$DIST/lib/sherpa/$_lib" ]; then
+                            _miss="$_miss
+  ${_f#"$DIST"/} → $_lib"
+                        fi
+                    done < <(readelf -d "$_f" 2>/dev/null | awk -F'[][]' '/NEEDED/{print $2}')
+                done
+                if [ -n "$_miss" ]; then
+                    echo "package: [FAIL] 这些二进制缺运行库（包里没有，目标机也没有同版本）：$_miss" >&2
+                    echo "         onnxruntime 缺失就加 LITE_DIST_WITH_ORT=1 ./tools/package.sh" >&2
+                    [ "$CROSS_PKG" = 1 ] && exit 1
+                    echo "package: [WARN] 本机包继续（同机通常能从 /usr/lib 找到）" >&2
+                fi
+            fi
         else
             echo "package: [FAIL] 语音/OCR 二进制编译失败（见上）" >&2
             exit 1
@@ -405,6 +435,31 @@ else
         echo "package: [WARN] cjson.so 架构为 ${_got:-?}、目标是 ${_want}，且本机没有同架构副本" >&2
         echo "         目标机 apt install lua-cjson，或用工具链重编 cjson 再打包" >&2
         cp "$_cjson" "$DIST/third_party/cjson/lua/5.1/" || true
+    fi
+fi
+
+# ---------------- 终局架构闸门（必须在所有 cp 之后） ----------------
+# 踩过一次（2026-11-30）：交叉打包忘了 `--build-dir build-arm64`，BUILD_DIR 还是宿主
+# 的 build/，于是 x86-64 的 liblite_cache/liblite_image/liblite_html 原样进了 arm64 包。
+# 打包一路绿灯，盒子上 lite 自己都起不来：
+#   cannot load liblite_cache.so; tried: …/build/liblite_cache.so（架构 x86-64，本机 arm64）
+# 比缺库更难查——缺库至少报的是库名。helper/ 的宿主 .so 本来就该剪（见上），
+# bin/lib/build 里冒出非目标架构只有一个解释：打包输入错了，当场失败。
+if [ "$CROSS_PKG" = 1 ]; then
+    _bad=""
+    for f in "$DIST"/bin/* "$DIST"/lib/*.so* "$DIST"/build/*.so*; do
+        [ -f "$f" ] || continue
+        [ "$(head -c4 "$f" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ] || continue   # 非 ELF（脚本/文本）跳过
+        [ "$(_elf_machine "$f" || true)" = "$WANT_MACHINE" ] && continue
+        _bad="$_bad
+  ${f#"$DIST"/}（e_machine=$(_elf_machine "$f" || echo ?)，目标 $WANT_MACHINE）"
+    done
+    if [ -n "$_bad" ]; then
+        echo "package: [FAIL] 宿主架构的二进制被塞进 $LITE_DIST_NAME：$_bad" >&2
+        echo "         先交叉编再指向它打包（package.sh 没有 --build-dir，用环境变量）：" >&2
+        echo "           ./tools/cross.sh --arch arm64                       # 产物进 build-arm64/" >&2
+        echo "           LITE_BUILD_DIR=$ROOT/build-arm64 LITE_DIST_ARCH=arm64 ./tools/package.sh" >&2
+        exit 1
     fi
 fi
 

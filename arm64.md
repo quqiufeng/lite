@@ -440,7 +440,9 @@ EOF
 ASR 文本正确、TTS `{"ok":true,...rtf<2}`。任何一个 FAIL 贴原始错误，别用「已 active」搪塞。
 
 自检完 **`kill` 掉这个 serve**（或改走 `serve_up.sh start` 统一管）：它持着 `mem.lock`，
-占着写权限，屏幕上那个自启 TUI 会静默降级成只读；杀掉后 TUI 需 `/reboot` 才拿回写权限。
+占着写权限。**冲突只在同一个工作目录**——`mem.lock` 是每目录一份，serve 在 `/root` 起、
+TUI 在别的目录跑就互不影响；同在 `/root` 时后起的那个会静默降级成只读（状态栏 `RO!`），
+杀掉 serve 后它仍需 `/reboot` 才拿回写权限。
 
 > 坑：`require("ffi.ocr").text()` 返回的是**拼接字符串**，`#r` 是字符数不是框数；
 > 取框用 `run()`（返回数组，每项 `.text`）。写自检脚本时最容易在这里算错。

@@ -1481,3 +1481,79 @@ ssh $B 'systemctl is-enabled asrd ttsd ocrd
 
 `zram-swap.service` 不进仓库：它跟具体内存大小绑（1.5G / zstd，见 §6.4），
 新盒子按 §6 生成配置，不是拷文件。
+
+## 十九、复盘后补的四刀（2026-11-30）
+
+前一轮加的「模型多候选 + `SO_RCVTIMEO`」只在本机 `cc` 里试过一个文件，`asrd.c`
+**其实编不过**——`file_ok()`/`pick_in_dirs()` 定义在文件后半段，`online_init()` 先用，
+C99 当成隐式声明 `int()`，随后 `static` 定义直接报
+`static declaration of 'file_ok' follows non-static declaration`。
+教训照旧：**改完 C 就 `./helper/build.sh <那个目标>`，别只 `cc -c` 或只挑一个文件**。
+
+### 19.1 修了什么
+
+| 位置 | 问题 | 改法 |
+|---|---|---|
+| `helper/asrsrc/asrd.c:31` | 缺前置声明，整文件编不过 | 在 `online_init()` 前加 `file_ok`/`pick_in_dirs` 的 `static` 原型 |
+| `asrd.c:315`、`ttsd.c:144` | `char cand[1200]` 往 1024 的 `buf` 里拷，`-Wformat-truncation` | 收到 1024，与调用方同宽 |
+| `tools/package.sh:275` | 二进制 NEEDED `libonnxruntime.so`，`LITE_DIST_WITH_ORT` 默认 0 却把它剪了；包「成功」，装到盒子三守护全 exit-code | 交叉包编完逐个 `readelf -d` 核 NEEDED，缺库**直接 exit 1**；本机包只 WARN |
+| `tools/install.sh` | 装完从不提 unit，语音/OCR 永远不可用且 `status` 看不出来 | 末尾打印 `helper/units/*.service` 的手装命令（仍**不自动**动 `/etc/systemd/system`） |
+
+### 19.2 新自检长什么样
+
+```
+package: 不带 libonnxruntime（34MB）；要自足打包就 LITE_DIST_WITH_ORT=1
+package: [FAIL] 这些二进制缺运行库（包里没有，目标机也没有同版本）：
+  bin/ocrd → libonnxruntime.so
+  lib/libocr_simple.so → libonnxruntime.so
+         onnxruntime 缺失就加 LITE_DIST_WITH_ORT=1 ./tools/package.sh
+```
+
+白名单只有 glibc/libstdc++/libgcc（目标机必有），其余一律要求包内有实体文件。
+`CROSS_PKG=1`（`WANT_MACHINE != HOST_MACHINE`，见 `package.sh:32`）才判失败——
+本机包同机能从 `/usr/lib` 找到，硬失败只会挡住正常的本机打包。
+
+### 19.3 为什么这条比「记得加变量」值钱
+
+`LITE_DIST_WITH_ORT=1` 是个**容易忘的一次性口头约定**，忘了的表现是「打包成功、安装成功、
+守护静默重启」，日志只有 `version 'VERS_1.28.2' not found`（§12.1 已踩过一次）。
+把它变成打包期断言后，忘变量 = 打包当场红，不必等到盒子上三个服务全挂。
+
+### 19.4 本轮验证
+
+- `helper/build.sh asrd ttsd asrctl lite-rms libocr_simple` 本机全过（零 error，仅 `SherpaOnnxOfflineTtsGenerate` 弃用警告与 ORT `warn_unused_result` 噪声）
+- 交叉包 `LITE_DIST_WITH_ORT=1` → 23M，`lib/sherpa/libonnxruntime.so` 34606912B
+- 交叉包**不带** ORT → 退出码 1，正是上面那段 FAIL
+- `./tools/test.sh` → `[unit] 1244 ok, 0 fail`；charts 379 ok
+
+## 二十、交叉打包会把宿主 `.so` 混进 arm64 包（2026-11-30 补）
+
+`package.sh` 的构建产物目录是 `BUILD_DIR="${LITE_BUILD_DIR:-$ROOT/build}"`（`tools/package.sh:13`），
+`--build-dir` 这层选项**不存在**——`cross.sh` 只是把产物写进 `build-arm64/`，要不要用它由你显式给环境变量。
+漏给的后果不是「编错」，而是**宿主 x86-64 的 .so 原样打进 arm64 包**：
+
+```
+cannot load liblite_cache.so; tried: /root/.local/share/lite/build/liblite_cache.so
+  （架构 x86-64，本机 arm64）, …
+```
+
+打包、安装全绿灯（`install.sh` 只 `cp`，不读 ELF），盒子上一启动就死——连 `lite` 自己都起不来。
+§19.4 里那个「23M」就是被污染的那份（正确体积 19M）；判别口径别用体积，用 e_machine。
+
+### 20.1 修法：终局架构闸门
+
+`tools/package.sh` 在所有 `cp` **之后**（`prune_foreign_helper_so "$DIST/lib"` 在 206 行只管当时已有的文件，
+而 `lib/liblite_image.so` 327 行才拷进来）加一段 `CROSS_PKG=1` 的扫描：`bin/*`、`lib/*.so*`、`build/*.so*`
+逐个读 ELF `e_machine`（非 ELF 跳过），不等于 `WANT_MACHINE` 就列出来并 `exit 1`，提示语直接给出
+`cross.sh` + `LITE_BUILD_DIR=…/build-arm64` 两行。`helper/` 不在此列——那里的宿主 `.so` 本来就该剪。
+
+### 20.2 本轮验证
+
+- 故意用默认 `BUILD_DIR`（x86 的 `build/`）交叉打包 → 退出码 1，点名 `lib/liblite_image.so`、
+  `build/liblite_cache.so`、`build/liblite_codesearch.so`、`build/liblite_html.so`（e_machine=62，目标 183）
+- `./tools/cross.sh --arch arm64` → 五个 `.so` 全 e_machine=183
+- `LITE_BUILD_DIR=$PWD/build-arm64 LITE_DIST_ARCH=arm64 LITE_DIST_WITH_ORT=1 ./tools/package.sh` → 19M，bin/lib/build 下 ELF 全 e=183
+- 部署 123 后 `bin/asrd|ttsd|ocrd`、`lib/libocr_simple.so`、`lib/sherpa/libonnxruntime.so` md5 与本地产物逐一相同
+- 盒子自检（serve + `POST /prompt`，agent 自己调工具）：OCR 6 框、ASR
+  `Yuyin時別和文字轉語音都在正常工作`、TTS `engine=matcha voice=zh-baker rtf=0.88`
+- `./tools/test.sh` → `[unit] 1244 ok, 0 fail`；charts 379 ok
