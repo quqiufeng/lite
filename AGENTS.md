@@ -49,6 +49,7 @@ MUST NOT：`python`/`sed -i` 改仓库文件（用 `edit`/`write`）；Chrome/We
 ./tools/run.sh --memory-export|import kb.jsonl [--all] [--prefix P]  # 记忆 ⇄ JSONL（省略路径=stdout）
 ./tools/run.sh plugins [--json]                                # 插件清单 + 加载错误
 ./tools/cluster.sh [--dry-run] [--jobs N] [--out DIR] tasks.tsv # 并行派活
+./tools/evals.sh [--filter P] [--repeat N] [--json]           # 轨迹评测（真模型，花钱；不进 test.sh）
 ```
 
 - **`cluster.sh`**：一行一槽 `<box>\t<dir>\t<prompt>[\t<task>]`，`local`/`-` 跑本机；并发度 = 槽数
