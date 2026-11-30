@@ -22,7 +22,7 @@ local ITEMS = {
     { "/reload", "reload lua tools/ffi" },
     { "/reboot [prompt]", "restart, then auto-send prompt (default too)" },
     { "/exit", "quit (same as quit + Enter, Ctrl+D)" },
-    { "?", "toggle this help" },
+    { "/help", "open this help (close: Esc/q/?/Ctrl+H)" },
 }
 
 function M.new(opts)

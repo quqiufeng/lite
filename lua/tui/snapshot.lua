@@ -9,7 +9,7 @@ local DiffView = require("tui.diff_view")
 
 local M = {}
 
-local HINT = "lite TUI · Enter 发送 · Ctrl+J 换行 · Tab 补全 · /session 会话 · Ctrl+G diff · Ctrl+T todo · ? help · Ctrl+D 退出"
+local HINT = "lite TUI · Enter 发送 · Ctrl+J 换行 · Tab 补全 · /session 会话 · Ctrl+G diff · Ctrl+T todo · /help 帮助 · Ctrl+D 退出"
 
 local function populate(transcript, messages, plugin_errors)
     transcript:add("info", HINT)

@@ -313,8 +313,6 @@ function M.run(opts)
         elseif k == "pgdown" then
             local _, th = layout(h, composer)
             transcript:scroll_down(math.max(1, th - 1))
-        elseif k == "char" and ev.text == "?" then
-            help_view = HelpView.new({ width = w, height = h })
         elseif k == "paste" or k == "char" then
             composer:insert(ev.text)
         end
