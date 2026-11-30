@@ -35,12 +35,25 @@ if [ "${LITE_SKIP_PACKAGE:-0}" = "1" ] || [ "$PREBUILT" = "1" ]; then
     # 到 dist 下），它的 tools/lite 也是可执行的，于是整个安装源切到那份残树：
     # 装完 lib/ 全空、build/ 只剩 cache+html，tui/capture/image 与 html→png 一起
     # 失联，而 install.sh 一路不报错（2026-11-28 在 123 上实测踩到）。
-    SRC="$ROOT"
-    [ -x "$SRC/tools/lite" ] || SRC="$DIST"
-    [ -x "$SRC/tools/lite" ] || {
-        echo "install: skip-package 但既没有 $DIST 也没有 $ROOT/tools/lite" >&2
-        exit 1
-    }
+    # 显式指定源树优先：release.sh 刚打完包，要装的就是那份**打包结果**，不是源码树。
+    # 从源码树装会同时错两头 —— build/ 里是调试残留（CMakeCache/dbg_*/verify*）而且
+    # 只有 liblite_html.so，package.sh 从 $LITEHTML_PREFIX 收进来的 liblitehtml.so.0 /
+    # libgumbo.so.0 永远到不了安装树；lib/ 那边反过来几乎是空的，dist/lib 里的
+    # jpeg/webp/png/ocr 全漏。release.sh 末尾那条每次必现的 WARN 就是这么来的。
+    if [ -n "${LITE_INSTALL_SRC:-}" ]; then
+        SRC="$LITE_INSTALL_SRC"
+        [ -x "$SRC/tools/lite" ] || {
+            echo "install: LITE_INSTALL_SRC=$SRC 不是可用的安装树（缺 tools/lite）" >&2
+            exit 1
+        }
+    else
+        SRC="$ROOT"
+        [ -x "$SRC/tools/lite" ] || SRC="$DIST"
+        [ -x "$SRC/tools/lite" ] || {
+            echo "install: skip-package 但既没有 $DIST 也没有 $ROOT/tools/lite" >&2
+            exit 1
+        }
+    fi
     echo "install: reusing existing tree ($SRC)"
 else
     # 原生库若比 C 源码旧，先重建；否则 dist 里的 .so 仍是老二进制。

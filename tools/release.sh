@@ -8,6 +8,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 . "$ROOT/tools/_arch.sh"
+DIST="$ROOT/dist/$LITE_DIST_NAME"
 INSTALL=1
 PREFIX_EXPLICIT=0
 if [ -n "${PREFIX:-}" ]; then
@@ -68,26 +69,40 @@ mkdir -p "$PREFIX/bin" 2>/dev/null || true
 LITE_INSTALL_LINK_LUA="${LITE_INSTALL_LINK_LUA:-1}"
 if [ "$(id -u)" -eq 0 ] || [ -w "$PREFIX/bin" ]; then
     # 始终传确定的 PREFIX：install.sh 会拿 $HOME 推默认目录，sudo 下 $HOME 变成 /root。
-    PREFIX="$PREFIX" LITE_SKIP_PACKAGE=1 LITE_INSTALL_LINK_LUA="$LITE_INSTALL_LINK_LUA" "$ROOT/tools/install.sh"
+    # LITE_INSTALL_SRC 指向刚打好的 dist 树：装的就是这份包，而不是源码树。
+    # 从源码树装的话 build/ 只有调试残留 + 单个 liblite_html.so、lib/ 几乎空，
+    # 与 dist/lib、dist/build 完全对不上（差别就是这条 WARN 反复出现的根）。
+    PREFIX="$PREFIX" LITE_SKIP_PACKAGE=1 LITE_INSTALL_SRC="$DIST" \
+        LITE_INSTALL_LINK_LUA="$LITE_INSTALL_LINK_LUA" "$ROOT/tools/install.sh"
 else
     if ! command -v sudo >/dev/null 2>&1; then
         echo "release: $PREFIX/bin is not writable and sudo is missing" >&2
         exit 1
     fi
-    sudo env PREFIX="$PREFIX" LITE_SKIP_PACKAGE=1 LITE_INSTALL_LINK_LUA="$LITE_INSTALL_LINK_LUA" "$ROOT/tools/install.sh"
+    sudo env PREFIX="$PREFIX" LITE_SKIP_PACKAGE=1 LITE_INSTALL_SRC="$DIST" \
+        LITE_INSTALL_LINK_LUA="$LITE_INSTALL_LINK_LUA" "$ROOT/tools/install.sh"
 fi
 
 APP="$PREFIX/share/lite"
 echo "installed: $PREFIX/bin/lite"
 
-# HTML→PNG 三件套缺件不报错的话，装完一切正常、一调 md2png 才炸，所以这里顺手查。
-if [ -f "$ROOT/build/liblite_html.so" ]; then
-    missing=""
-    for f in liblite_html.so liblitehtml.so.0 libgumbo.so.0; do
-        [ -f "$APP/build/$f" ] || missing="$missing $f"
-    done
-    if [ -n "$missing" ]; then
-        echo "release: [WARN] $APP/build 缺:$missing（md2png/web2png/trending 会不可用）" >&2
+# 装完核对「装的这份 == 刚打的这份」：只查三个 html 文件是治标，真正能漏的是
+# 任何一个 .so（dist/lib 的 jpeg/webp/png/ocr、build 的 cache/tui/image、sherpa 的 ORT）。
+# 判据是逐字节，而不是「存在」——存在但版本旧比缺失更难查：
+# x86 .so 混进 arm64 包、旧二进制配新源码，都是先跑起来再莫名崩。
+if [ -d "$DIST" ]; then
+    bad=0
+    while IFS= read -r rel; do
+        if [ ! -f "$APP/$rel" ]; then
+            echo "release: [DIFF] 缺 $rel" >&2; bad=$((bad + 1))
+        elif ! cmp -s "$DIST/$rel" "$APP/$rel"; then
+            echo "release: [DIFF] 内容不同 $rel" >&2; bad=$((bad + 1))
+        fi
+    done < <(cd "$DIST" && { find lib build -name '*.so*' -type f; find bin -type f; } | sort)
+    if [ "$bad" -gt 0 ]; then
+        echo "release: [WARN] 安装树与 $DIST 有 $bad 处不一致（上面逐条列出）" >&2
+    else
+        echo "release: 安装树与 dist 一致（bin/lib/build 全部逐字节相同）"
     fi
 fi
 
