@@ -426,7 +426,11 @@ fi
 DIST_MAX_FILE_MB="${LITE_DIST_MAX_FILE_MB:-16}"
 # 例外：显式要的 libonnxruntime（LITE_DIST_WITH_ORT=1）是语音/OCR 守护的运行库，
 # 34MB 是它的真实体积，不是「误打包系统库」。
-_ort_exempt=""
+# 必须是**数组**而不是空字符串：`"${_ort_exempt[@]}"` 对空标量会展开成一个空参数，
+# find 收到 `''` 就报「No such file」退 1，stderr 又被 2>/dev/null 吞掉，
+# pipefail + set -e 直接把脚本杀掉 —— 现象和下面注释里那个坑一模一样：
+# tar 不跑，dist 里的 tar.gz 停在上一次的旧产物，「看起来打包成功」装出去的是旧代码。
+_ort_exempt=()
 [ "${LITE_DIST_WITH_ORT:-0}" = "1" ] && _ort_exempt=( ! -path "$DIST/lib/sherpa/libonnxruntime.so*" )
 big="$(find "$DIST" -type f -size +"${DIST_MAX_FILE_MB}"M "${_ort_exempt[@]}" -printf '%s %p\n' 2>/dev/null | sort -rn | head -5)"
 if [ -n "$big" ]; then

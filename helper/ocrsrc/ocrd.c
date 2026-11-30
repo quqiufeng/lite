@@ -133,6 +133,12 @@ int main(int argc, char **argv){
     strncpy(addr.sun_path, sockpath, sizeof(addr.sun_path) - 1);
     if (bind(srv, (struct sockaddr *)&addr, sizeof addr) < 0) { perror("bind"); return 1; }
     chmod(sockpath, 0666);
+    // 记下自己这个 socket 文件的 inode：退出的 unlink 只该删**自己**的。
+    // 否则崩溃重启时，正在退出的旧实例会把新实例刚 bind 好的 socket 删掉 ——
+    // 现象是 `systemctl is-active ocrd` = active、`ss -xl` 也显示在听，但
+    // /run/ocrd.sock 这个文件不存在，客户端一律 connect 失败（123 上实测踩过）。
+    struct stat sock_st;
+    int have_sock_st = (stat(sockpath, &sock_st) == 0);
     if (listen(srv, 8) < 0) { perror("listen"); return 1; }
 
     signal(SIGTERM, on_sig);
@@ -167,7 +173,13 @@ int main(int argc, char **argv){
         close(c);
     }
     close(srv);
-    unlink(sockpath);
+    // 只在路径还指向自己那个 inode 时才删（见上面 bind 后的注释）
+    if (have_sock_st) {
+        struct stat now;
+        if (stat(sockpath, &now) == 0
+            && now.st_dev == sock_st.st_dev && now.st_ino == sock_st.st_ino)
+            unlink(sockpath);
+    }
     free(line);
     ocr_simple_destroy(h);
     fprintf(stderr, "ocrd: bye\n");

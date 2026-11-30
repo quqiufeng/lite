@@ -80,16 +80,30 @@ if MODELS then
     -- 全缺、插件里的 OCR 静默返回空（微信搜索退化成 blind 盲点）。统一归一化。
     MODELS = MODELS:gsub("/+$", "") .. "/"
 else
-    MODELS = first_file(under({
+    local _cand = under({
         "/models/ocr/ch_PP-OCRv4_det_infer.onnx",
         "/third_party/ocr/models/ocr/ch_PP-OCRv4_det_infer.onnx",
-    }))
+    })
+    -- 模型 15MB 不进 git：本机摆 /data/models/ocr，盒子摆 ~/models/ocr。
+    -- 只查 $LITE_ROOT/models 下面的话，安装版永远报 "models not found"，
+    -- 而 ocrd.c 那边早有同样的自动目录 —— 两边候选必须对齐（123 上实测）。
+    local _home = (os.getenv("HOME") or ""):gsub("/+$", "")
+    for _, d in ipairs({ _home ~= "" and (_home .. "/models/ocr") or "", "/data/models/ocr" }) do
+        if d ~= "" then _cand[#_cand + 1] = d .. "/ch_PP-OCRv4_det_infer.onnx" end
+    end
+    MODELS = first_file(_cand)
     if MODELS then MODELS = MODELS:match("^(.*)/[^/]+$") .. "/" end
 end
 
 local ORT_CANDIDATES = { env("LITE_ORT") or "" }
 for _, p in ipairs(under({
     "/lib/libonnxruntime.so.1",
+    "/lib/libonnxruntime.so",
+    -- 随包的 sherpa/ORT 走 $ORIGIN 放进 lib/sherpa：sysroot 里那份 arm64 ORT 的
+    -- soname 是 libonnxruntime.so（**没有** .so.1 后缀），只列 .so.1 会让进程内 OCR
+    -- 在盒子上报加载失败，而守护进程只用 rpath 找得到 —— 两边不一致最难查。
+    "/lib/sherpa/libonnxruntime.so.1",
+    "/lib/sherpa/libonnxruntime.so",
     "/third_party/ocr/lib/libonnxruntime.so.1",
 })) do
     ORT_CANDIDATES[#ORT_CANDIDATES + 1] = p

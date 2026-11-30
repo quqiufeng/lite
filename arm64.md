@@ -380,6 +380,8 @@ probe rc=4 (unreachable)  → ssh 上去 serve_up.sh status / logs 看日志
 probe rc=5 (unstable)     → 再采一轮
 ```
 
+装完包要验「agent 真的能用」，见 §7.1 发布后自检（起 serve + `POST /prompt` 让它自己调工具）。
+
 ### 6.3 谁编谁跑（重要）
 
 **C/ABI 硬验证放远端实例，本机只做小改与文本级验证**（`design.md:D10`）：
@@ -413,6 +415,35 @@ curl -s -X POST http://<box>:8765/prompt -d '{"prompt":"回两个字：在线"}'
 
 `md2png` 是 arm64 上最容易漏的一环（它同时依赖 `liblite_html` + `liblitehtml.so.0` +
 `libgumbo.so.0` + `$ORIGIN`）。装完在盒子上出一次图确认字节数正常，别只看 `--version`。
+
+### 7.1 发布后自检：让盒子自己跑（**推荐**，别用 `lite-lua -e` 调库）
+
+**`lite-lua -e 'require("ffi.ocr")...'` 只能证明「库层能加载」，证明不了 agent 真的能用它**——
+插件发现（`helper/` 扫描 + schema）、`/run/*.sock` 转发、`mem.lock`、工具派发与回值，这些都绕过了。
+发布后验收必须让**盒子上的 agent 自己调工具**：
+
+```bash
+# 1 起 serve（headless，占 mem.lock；屏幕上的 TUI 实例会因此写不了记忆）
+ssh root@<box> 'cd ~/.local/share/lite && setsid nohup ./tools/run.sh serve \
+    --host 127.0.0.1 --port 8765 > /tmp/serve.log 2>&1 < /dev/null &'
+# 2 探活：**启动期会超时，重试到 200**（别把首次 124 当故障）
+ssh root@<box> 'for i in $(seq 10); do curl -s -m 3 -o /dev/null -w "%{http_code}\n" \
+    http://127.0.0.1:8765/health && break; sleep 2; done'
+# 3 下自检指令：让 agent 用工具真跑，回报值不要报「状态」
+ssh root@<box> 'curl -s -m 880 -X POST http://127.0.0.1:8765/prompt \
+  -H "Content-Type: application/json" -d @-' <<'EOF'
+{"prompt":"自检语音与 OCR 三条链路，用你自己的工具真跑：① OCR 识别 /tmp/ocrtest.png，报框数+首行；② 语音识别 /tmp/rt.wav，报文本；③ 语音合成「自检通过」play=false，报引擎与耗时。每条贴实际返回值，失败贴错误原文，最后三行总结 ok/fail。"}
+EOF
+```
+
+判据：OCR 框数与文本**逐字**和本机一致（同一张图本机 6 框就必须 6 框，不是「有返回就算过」）、
+ASR 文本正确、TTS `{"ok":true,...rtf<2}`。任何一个 FAIL 贴原始错误，别用「已 active」搪塞。
+
+自检完 **`kill` 掉这个 serve**（或改走 `serve_up.sh start` 统一管）：它持着 `mem.lock`，
+占着写权限，屏幕上那个自启 TUI 会静默降级成只读；杀掉后 TUI 需 `/reboot` 才拿回写权限。
+
+> 坑：`require("ffi.ocr").text()` 返回的是**拼接字符串**，`#r` 是字符数不是框数；
+> 取框用 `run()`（返回数组，每项 `.text`）。写自检脚本时最容易在这里算错。
 
 ---
 
