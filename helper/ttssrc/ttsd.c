@@ -14,6 +14,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include "c-api.h"
 
 #define MAXLINE 65536
@@ -128,6 +129,25 @@ static void serve(int fd, char *lbuf) {
   }
 }
 
+static int file_ok(const char *p) {
+  struct stat st;
+  return p && *p && stat(p, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+// 在 dirs[] 里拼 rel 找第一个存在的文件；都不在就留第一个拼出来的路径（报错好指路）。
+static void pick_in_dirs(const char *const *dirs, int n, const char *rel,
+                         char *buf, size_t cap) {
+  int i;
+  buf[0] = 0;
+  for (i = 0; i < n; i++) {
+    if (!dirs[i] || !*dirs[i]) continue;
+    char cand[1024];   // 与调用方 buf 同宽：1200 会触发 -Wformat-truncation
+    snprintf(cand, sizeof cand, "%s/%s", dirs[i], rel);
+    if (!buf[0]) snprintf(buf, cap, "%s", cand);
+    if (file_ok(cand)) { snprintf(buf, cap, "%s", cand); return; }
+  }
+}
+
 int main(int argc, char **argv) {
   const char *acoustic = getenv("TTSD_ACOUSTIC");
   const char *vocoder  = getenv("TTSD_VOCODER");
@@ -136,8 +156,48 @@ int main(int argc, char **argv) {
   const char *sock     = getenv("TTSD_SOCK");
   int threads = atoi(getenv("TTSD_THREADS") ? getenv("TTSD_THREADS") : "4");
   if (!sock) sock = "/run/ttsd.sock";
+  // 模型路径多候选，顺序与 asrd.c / voice_tts.lua 一致：
+  // $LITE_HOME/models > $HOME/models > /data/models。原来缺任何一个 TTSD_* 就直接
+  // 退出 2（「need TTSD_ACOUSTIC/...」），等于把 unit 的绝对路径变成硬依赖：
+  // 换台机器布局不同就得改 unit，忘改就 systemd 无限重启。
+  static char a_buf[1024], v_buf[1024], l_buf[1024], t_buf[1024];
+  if (!acoustic || !vocoder || !lexicon || !tokens) {
+    static char lite_models[1024], home_models[1024];
+    const char *home = getenv("HOME");
+    const char *lh = getenv("LITE_HOME");
+    if (!home || !*home) home = "/root";
+    snprintf(home_models, sizeof home_models, "%s/models", home);
+    if (lh && *lh) snprintf(lite_models, sizeof lite_models, "%s/models", lh);
+    else snprintf(lite_models, sizeof lite_models, "%s/.local/share/lite/models", home);
+    const char *mdirs[3] = { lite_models, home_models, "/data/models" };
+    if (!acoustic) {
+      pick_in_dirs(mdirs, 3, "sherpa/matcha-icefall-zh-baker/model-steps-3.onnx",
+                   a_buf, sizeof a_buf);
+      acoustic = a_buf;
+    }
+    if (!vocoder) {
+      pick_in_dirs(mdirs, 3, "sherpa/vocos-22khz-univ.onnx", v_buf, sizeof v_buf);
+      vocoder = v_buf;
+    }
+    if (!lexicon) {
+      pick_in_dirs(mdirs, 3, "sherpa/matcha-icefall-zh-baker/lexicon.txt",
+                   l_buf, sizeof l_buf);
+      lexicon = l_buf;
+    }
+    if (!tokens) {
+      pick_in_dirs(mdirs, 3, "sherpa/matcha-icefall-zh-baker/tokens.txt",
+                   t_buf, sizeof t_buf);
+      tokens = t_buf;
+    }
+  }
   if (!acoustic || !vocoder || !lexicon || !tokens) {
     fprintf(stderr, "need TTSD_ACOUSTIC/VOCODER/LEXICON/TOKENS\n");
+    return 2;
+  }
+  if (!file_ok(acoustic) || !file_ok(vocoder) || !file_ok(lexicon) || !file_ok(tokens)) {
+    // 缺文件就别把路径塞给 sherpa：create 会失败甚至 abort，日志只剩「重启」。
+    fprintf(stderr, "ttsd: 模型缺文件：acoustic=%s vocoder=%s lexicon=%s tokens=%s\n",
+            acoustic, vocoder, lexicon, tokens);
     return 2;
   }
 
@@ -173,6 +233,12 @@ int main(int argc, char **argv) {
   for (;;) {
     int c = accept(s, NULL, NULL);
     if (c < 0) continue;
+    // 单线程 accept→serve 到 EOF 才接下一个：连上来不说话（被杀的 ttscli、挂住的调试
+    // 连接）能把整个守护卡死，表现是「ttsd active、socket 在 listen、每句合成超时」，
+    // voice_tts 会静默退回 18s 的一次性二进制——看着像「常驻没生效」。asrd 同样的坑
+    // （SO_RCVTIMEO 兜底，见 asrd.c 主循环）。
+    struct timeval tv; tv.tv_sec = 60; tv.tv_usec = 0;
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     serve(c, lbuf);
     close(c);
   }

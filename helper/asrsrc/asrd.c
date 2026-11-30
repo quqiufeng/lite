@@ -31,6 +31,11 @@ static const SherpaOnnxOfflineRecognizer *g_rec = NULL;
 static double now_ms(void);
 static void json_esc(const char *src, char *dst, size_t cap);
 static float *read_raw_pcm(const char *path, int32_t *out_n);
+// 定义在下面（模型路径解析），但 online_init() 先用：不前置声明 C99 会当成
+// 隐式声明 int()，随后 static 定义就「跟前面的非 static 声明冲突」直接编不过。
+static int file_ok(const char *p);
+static void pick_in_dirs(const char *const *dirs, int n, const char *rel,
+                         char *buf, size_t cap);
 static const SherpaOnnxOnlineRecognizer *g_onl = NULL;
 static const SherpaOnnxOnlineStream *g_ost = NULL;
 static char g_otext[8192];
@@ -41,7 +46,51 @@ static int online_init(void) {
   const char *joi = getenv("ASR_ONLINE_JOIN");
   const char *tok = getenv("ASR_ONLINE_TOKENS");
   const char *thr = getenv("ASR_ONLINE_THREADS");
+  // 流式模型同理多候选：unit 里那四个绝对路径只是「一二三号盒子当前的布局」，
+  // 不设就按 $LITE_HOME/models > $HOME/models > /data/models 找同一个目录。
+  static char e_buf[1024], d_buf[1024], j_buf[1024], t_buf[1024];
+  if (!enc || !dec || !joi || !tok) {
+    static char lite_models[1024], home_models[1024];
+    const char *home = getenv("HOME");
+    const char *lh = getenv("LITE_HOME");
+    if (!home || !*home) home = "/root";
+    snprintf(home_models, sizeof home_models, "%s/models", home);
+    if (lh && *lh) snprintf(lite_models, sizeof lite_models, "%s/models", lh);
+    else snprintf(lite_models, sizeof lite_models, "%s/.local/share/lite/models", home);
+    const char *mdirs[3] = { lite_models, home_models, "/data/models" };
+    // 两个已知目录名都试；第一个有 tokens.txt 的就是它
+    const char *subs[2] = {
+      "stream/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23",
+      "stream"
+    };
+    int i;
+    for (i = 0; i < 2 && (!tok || !*tok || !file_ok(tok)); i++) {
+      char rel[512];
+      snprintf(rel, sizeof rel, "%s/tokens.txt", subs[i]);
+      pick_in_dirs(mdirs, 3, rel, t_buf, sizeof t_buf);
+      if (!file_ok(t_buf)) continue;
+      tok = t_buf;
+      char r2[512];
+      snprintf(r2, sizeof r2, "%s/encoder-epoch-99-avg-1.int8.onnx", subs[i]);
+      pick_in_dirs(mdirs, 3, r2, e_buf, sizeof e_buf);
+      snprintf(r2, sizeof r2, "%s/decoder-epoch-99-avg-1.int8.onnx", subs[i]);
+      pick_in_dirs(mdirs, 3, r2, d_buf, sizeof d_buf);
+      snprintf(r2, sizeof r2, "%s/joiner-epoch-99-avg-1.int8.onnx", subs[i]);
+      pick_in_dirs(mdirs, 3, r2, j_buf, sizeof j_buf);
+      if (!enc || !*enc) enc = e_buf;
+      if (!dec || !*dec) dec = d_buf;
+      if (!joi || !*joi) joi = j_buf;
+      break;
+    }
+  }
   if (!enc || !dec || !joi || !tok) return -1;
+  if (!file_ok(enc) || !file_ok(dec) || !file_ok(joi) || !file_ok(tok)) {
+    // 文件不在就别把路径塞给 sherpa：它会在 create 里直接 abort/段错误，
+    // 整个守护退出 → systemd 无限重启，日志里只剩「重启」看不出为什么。
+    fprintf(stderr, "asrd: online=off（流式模型缺文件：%s）\n",
+            !file_ok(enc) ? enc : !file_ok(dec) ? dec : !file_ok(joi) ? joi : tok);
+    return -1;
+  }
   SherpaOnnxOnlineRecognizerConfig cfg;
   memset(&cfg, 0, sizeof cfg);
   cfg.feat_config.sample_rate = 16000;
@@ -245,6 +294,30 @@ static void handle(char *line, char *resp, size_t cap) {
   snprintf(resp, cap, "{\"ok\":1,\"text\":\"%s\",\"ms\":%d}", text, (int)(ms + 0.5));
 }
 
+// ---- 模型路径解析：显式环境变量 > 候选目录 ----------------------------------
+// 顺序与 ocrd.c / lua/ffi/ocr.lua 对齐：$LITE_HOME/models > $HOME/models > /data/models。
+// 只认 $HOME/models/sensevoice 的话，换台盒子（模型放 $LITE_HOME 或 /data/models）
+// 就得改 unit —— 「多候选探测，不靠 export 一堆变量」是这份代码的约定。
+static int file_ok(const char *p) {
+  struct stat st;
+  return p && *p && stat(p, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+// 在 dirs[] 里拼 rel 找第一个存在的文件；都不在就返回第一个拼出来的路径
+// （这样后续报错能指到「本该在哪」，而不是一个空串）。
+static void pick_in_dirs(const char *const *dirs, int n, const char *rel,
+                         char *buf, size_t cap) {
+  int i;
+  buf[0] = 0;
+  for (i = 0; i < n; i++) {
+    if (!dirs[i] || !*dirs[i]) continue;
+    if (!buf[0]) snprintf(buf, cap, "%s/%s", dirs[i], rel);
+    char cand[1024];   // 与调用方 buf 同宽：1200 会触发 -Wformat-truncation
+    snprintf(cand, sizeof cand, "%s/%s", dirs[i], rel);
+    if (file_ok(cand)) { snprintf(buf, cap, "%s", cand); return; }
+  }
+}
+
 int main(void) {
   const char *model = getenv("ASR_MODEL");
   const char *tokens = getenv("ASR_TOKENS");
@@ -255,16 +328,27 @@ int main(void) {
   // 兜底路径别再写 /root：root 之外跑（普通用户 / 换 home）就 silently 指向不存在的模型，
   // 表现是 asrd 起来但每次识别都 read_wave_failed 之外还先报模型加载失败。
   static char model_buf[1024], tokens_buf[1024];
+  static char lite_models[1024], home_models[1024];
   const char *home = getenv("HOME");
+  const char *lh = getenv("LITE_HOME");
   if (!home || !*home) home = "/root";
+  snprintf(home_models, sizeof home_models, "%s/models", home);
+  if (lh && *lh) snprintf(lite_models, sizeof lite_models, "%s/models", lh);
+  else snprintf(lite_models, sizeof lite_models, "%s/.local/share/lite/models", home);
+  const char *mdirs[3] = { lite_models, home_models, "/data/models" };
   if (!model) {
-    snprintf(model_buf, sizeof model_buf, "%s/models/sensevoice/model.int8.onnx", home);
+    pick_in_dirs(mdirs, 3, "sensevoice/model.int8.onnx", model_buf, sizeof model_buf);
+    if (!file_ok(model_buf))  // 非量化版也认，免得非要把 model.int8.onnx 改名
+      pick_in_dirs(mdirs, 3, "sensevoice/model.onnx", model_buf, sizeof model_buf);
     model = model_buf;
   }
   if (!tokens) {
-    snprintf(tokens_buf, sizeof tokens_buf, "%s/models/sensevoice/tokens.txt", home);
+    pick_in_dirs(mdirs, 3, "sensevoice/tokens.txt", tokens_buf, sizeof tokens_buf);
     tokens = tokens_buf;
   }
+  if (!file_ok(model) || !file_ok(tokens))
+    fprintf(stderr, "asrd: [WARN] 模型/词表不在（试过 %s、%s、/data/models）；"
+                    "用 ASR_MODEL / ASR_TOKENS 指过去\n", lite_models, home_models);
   if (!sockpath) sockpath = "/run/asrd.sock";
   if (!lang) lang = "auto";
 

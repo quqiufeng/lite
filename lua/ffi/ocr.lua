@@ -88,7 +88,10 @@ else
     -- 只查 $LITE_ROOT/models 下面的话，安装版永远报 "models not found"，
     -- 而 ocrd.c 那边早有同样的自动目录 —— 两边候选必须对齐（123 上实测）。
     local _home = (os.getenv("HOME") or ""):gsub("/+$", "")
-    for _, d in ipairs({ _home ~= "" and (_home .. "/models/ocr") or "", "/data/models/ocr" }) do
+    local _lite = (os.getenv("LITE_HOME") or (_home ~= "" and (_home .. "/.local/share/lite") or "")):gsub("/+$", "")
+    for _, d in ipairs({ _lite ~= "" and (_lite .. "/models/ocr") or "",
+                         _home ~= "" and (_home .. "/models/ocr") or "",
+                         "/data/models/ocr" }) do
         if d ~= "" then _cand[#_cand + 1] = d .. "/ch_PP-OCRv4_det_infer.onnx" end
     end
     MODELS = first_file(_cand)

@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <fcntl.h>
 
 typedef struct ocr_simple_t ocr_simple_t;
@@ -152,6 +153,11 @@ int main(int argc, char **argv){
     while (!g_stop) {
         int c = accept(srv, NULL, NULL);
         if (c < 0) { if (errno == EINTR) continue; break; }
+        // 连上来不说话（被杀的 Python 客户端、调试时挂住的连接）会把单线程主循环
+        // 永久卡死：`systemctl is-active` 还是 active、socket 也在 listen，但所有
+        // 调用超时。asrd 踩过同一个坑（asrd.c 主循环的 SO_RCVTIMEO）。
+        struct timeval tv; tv.tv_sec = 60; tv.tv_usec = 0;
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         ssize_t n = read_line(c, line, MAXLINE);
         if (n <= 0) { close(c); continue; }
         if (strcmp(line, "PING") == 0) {
