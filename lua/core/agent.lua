@@ -827,8 +827,12 @@ function M:request_messages(text, stream, opts)
         local query = self.prompt.recall_query(text, self.ctx.session.messages)
         local items
         block, items = self.memory:context(query, {
-            limit = 8,
-            max_chars = 2400,
+            -- 自动注入是「补料」，不是「换题」：命中少、门槛高（memory.lua 的
+            -- 空话查询闸门只对 auto 生效），宁可这一轮不注入，也不让旧悬案
+            -- 顶掉用户当前这句话。
+            limit = 3,
+            max_chars = 1200,
+            auto = true,
             session_id = self.ctx.session.id,
             -- 自命中闸门：query 就是最新这句用户原文，所以刚落盘的自己 100% 命中；
             -- 最近两条 msg（本轮这句 + 上一条）原文都在窗口里，召回等于把 prompt

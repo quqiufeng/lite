@@ -216,15 +216,39 @@ function M.memory_block(items, opts)
     local max_chars = tonumber(opts.max_chars) or 2400
     local item_chars = tonumber(opts.item_chars) or 400
 
-    local lines = {
-        "<retrieved_memory>",
-        "Retrieved from local workspace memory for this request (may be stale; use only if relevant):",
-    }
-    local used = #lines[1] + #lines[2]
+    -- 前言两档：预算紧（<600 字）时只留一句，否则连「旧悬案不等于当前任务」
+    -- 这层意思都吃掉条目名额，等于把补料预算全花在免责声明上。
+    local lines
+    if max_chars < 600 then
+        lines = {
+            "<retrieved_memory>",
+            "Recalled memory — NOT the current task; use only if it directly helps:",
+        }
+    else
+        lines = {
+            "<retrieved_memory>",
+            "Background notes from local memory. These are NOT the current task:",
+            "the task is whatever the user's latest message asks for. Do not switch",
+            "to an item here just because it looks unfinished or says it awaits a",
+            "decision — such notes are usually old and already resolved. Use an item",
+            "only if it directly helps with the current question, otherwise ignore it",
+            "(they may be stale):",
+        }
+    end
+    -- 前言整段都要计入预算：只减掉两行会让块体溢出 max_chars 一个前言的量。
+    -- 尾部两行（recall 提示 + 闭合标签）先扣，条目才不会被挤到标签外。
+    local used = 0
+    for _, l in ipairs(lines) do used = used + #l + 1 end
+    local tail = #"Call recall(query, limit) if you need more older context." + 1
+        + #"</retrieved_memory>" + 1
+    used = used + tail
     for _, it in ipairs(items) do
         local text = tostring(it.text or ""):gsub("%s+", " ")
         if #text > item_chars then text = text:sub(1, item_chars) .. "..." end
-        local line = string.format("- [%s] %s", tostring(it.key or "?"), text)
+        -- (old summary) 挂的是「这是什么」而不是「这值多少」：模型读到的每一行都得
+        -- 自带时态，否则它分不清"用户在问的事"和"八轮前的一句半截结论"。
+        local mark = it.old and "(old summary) " or ""
+        local line = string.format("- [%s] %s%s", tostring(it.key or "?"), mark, text)
         if used + #line + 1 > max_chars then break end
         lines[#lines + 1] = line
         used = used + #line + 1

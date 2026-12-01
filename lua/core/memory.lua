@@ -641,6 +641,122 @@ local function last_sentence(s, max)
     return clip_utf8(s, max)
 end
 
+-- 未决话术切除。
+--
+-- 模型收尾爱写「还没动，等你确认」「是否需要我…」。这些话一旦进 epoch 就被冻成一条
+-- 永久待办假象：事后来做完了，摘要里仍写着"还没动"，下一轮自动召回把它当活任务翻出来
+-- ——这就是"每隔一段时间翻旧账"的来源。折叠是确定性的文本拼装，所以这里也用确定性的
+-- 后缀表切，不引入模型判断（同批 turn 必须每次折出同一个结果）。
+--
+-- 为什么丢整句而不是切半句：待办和它指向的事往往同处一句（"播放卡顿还没动，等你确认
+-- 要不要降分辨率"），留半句只剩个没主语残句，比原来更像活任务。
+local PENDING_MARK = {
+    "等你", "等你说", "你确认", "你确定", "你定", "说一声", "你看着办",
+    "确认后我再", "待确认", "待你确认",
+    "要不要", "是否需要", "是否要", "需要我", "需要开启", "需要帮你",
+    "我再动手", "我再开始", "我不动了",
+    "还没", "尚未", "没动", "未开始", "没有动过", "暂时不动",
+}
+-- 结构信号：把"要不要我做 X"这类不带固定词的说法也兜住。
+local PENDING_LEAD = { "如果你", "或者你", "你要是", "你想", "你可以", "我可以", "要我" }
+
+-- 分句符：换行/句末标点/分号。逗号不切——中文逗号分句太碎，会把一句话拆成
+-- "还要做什么"的碎片，反而更难读。
+local CLAUSE_SEP = { "。", "！", "？", "!", "?", "\n", "；", ";" }
+
+-- 一个分句是否是「未决/请示」。
+local function clause_pending(cl)
+    for i = 1, #PENDING_MARK do
+        if cl:find(PENDING_MARK[i], 1, true) then return true end
+    end
+    if cl:find("？%s*$") or cl:find("?%s*$") or cl:find("吗%s*[。.]?%s*$") then return true end
+    for i = 1, #PENDING_LEAD do
+        if cl:find(PENDING_LEAD[i], 1, true) then return true end
+    end
+    return false
+end
+
+-- 把一段文本里的未决分句整句丢掉（幂等、保行结构）。
+-- 丢整句而不是切半句：待办和它指向的事常同处一句（"播放卡顿还没动，等你确认要不要
+-- 降分辨率"），留半句只剩没主语的残句，比原来更像活任务。
+local function strip_pending(s, max)
+    s = tostring(s or "")
+    if s ~= "" then
+        local keep = true
+        for i = 1, #PENDING_MARK do
+            if s:find(PENDING_MARK[i], 1, true) then keep = false; break end
+        end
+        if keep then
+            for i = 1, #PENDING_LEAD do
+                if s:find(PENDING_LEAD[i], 1, true) then keep = false; break end
+            end
+        end
+        if keep and not (s:find("？", 1, true) or s:find("?", 1, true)) then
+            if max and max > 0 then s = clip_utf8(s, max) end
+            return s
+        end
+    end
+    -- 不折叠空白：epoch 正文是多行摘要。早先版本在入口 `gsub("%s+", " ")`，
+    -- 结果「切未决话术」顺手把整个多行块压成一整段，行结构全丢。
+    local kept, pos = {}, 1
+    while pos <= #s do
+        local best_a, best_b
+        for i = 1, #CLAUSE_SEP do
+            local a, b = s:find(CLAUSE_SEP[i], pos, true)
+            if a and (not best_a or a < best_a) then best_a, best_b = a, b end
+        end
+        local cl
+        if not best_a then cl = s:sub(pos) else cl = s:sub(pos, best_b) end
+        if not clause_pending(cl) then kept[#kept + 1] = cl end
+        if not best_a then break end
+        pos = best_b + 1
+    end
+    s = table.concat(kept)
+    -- 切完常留下孤零零的转折词（"…）另外，"），它指向的内容已经没了。
+    s = s:gsub("[ \t]*(另外|还有|顺便|然后)[，,][ \t]*$", "")
+    s = s:gsub("[ \t]+$", ""):gsub("^\n+", "")
+    if max and max > 0 then s = clip_utf8(s, max) end
+    return s
+end
+
+-- epoch 一行 = "[轮号] <用户原话> →（工具摘要）<模型结论>"。
+-- 只切「结论」段：用户原话是检索抓手（query 往往就是用户那句话），动了就是把召回
+-- 的钩子砍掉。分隔点取工具摘要那个 "）"（工具轮），没有就取 " → "（纯对话轮）。
+local function strip_line_pending(line)
+    line = tostring(line or "")
+    local head, tail = "", line
+    -- 锚点必须是工具摘要的开括号 "→（"，不能"最后一个 ）"：结论里常带括号
+    -- （"…等你定：**cog 留着**（轻、已验证直出）"），取最后一个 ） 会把整段
+    -- 未决话术划进 head 原样留下——探针里就是这条没被切掉。
+    local _, b = line:find(" →（", 1, true)
+    if b then
+        local _, d = line:find("）", b, true)
+        if d then head, tail = line:sub(1, d), line:sub(d + 1)
+        else head, tail = line:sub(1, b), line:sub(b + 1) end
+    else
+        local _, c = line:find(" → ", 1, true)
+        if c then head, tail = line:sub(1, c), line:sub(c + 1) end
+    end
+    local t2 = strip_pending(tail, 0):gsub("^%s+", "")
+    -- 结论整段被切掉时 head 尾部会剩个悬空的 " → "，看着像个没写完的待办，
+    -- 正好是要避免的那种"钩子"。跟工具轮那个 "→（…）" 不同，这个箭头没有内容可指。
+    if t2 == "" then return (head:gsub("%s*→%s*$", "")) end
+    return head .. t2
+end
+
+-- 整块 epoch 文本过一遍 strip_line_pending，切空的行整行丢掉。
+-- 读侧也跑一次是为了老数据：写侧修复只影响以后折出来的批次，库里已有的
+-- "等你确认 / 还没动" 不会自己变干净，而那些正是当前会话里被反复翻出来的。
+local function strip_epoch_text(text)
+    text = tostring(text or "")
+    local out = {}
+    for line in (text .. "\n"):gmatch("([^\n]*)\n") do
+        local l = strip_line_pending(line)
+        if #l >= 4 then out[#out + 1] = l end
+    end
+    return table.concat(out, "\n")
+end
+
 function M:remember_turn(session_id, turn, user, assistant, tools)
     local sid = tostring(session_id or "session")
     local meta = self:session_meta(sid)
@@ -697,15 +813,21 @@ function M:fold_epoch(session_id, from, to)
             -- 工具 = 没有新信息。不用模型判断，才不会出现同一批 turn 两种折法。
             local tl = table.concat(d.tools or {}, ",")
             if #u + #a >= EPOCH_MIN_INFO or tl ~= "" then
+                local line
                 if tl ~= "" then
                     -- 工具轮：抓手是"对什么做了什么"，加上结论（末句）。
                     -- 首句在这里基本是"好的，我先看下"，占了 200 字节预算却零信息。
                     local dig = table.concat(d.ta or d.tools or {}, "; ")
-                    local tail = last_sentence(d.a, 120)
-                    lines[#lines + 1] = string.format("[%d] %s →（%s）%s", i, u, dig, tail)
+                    -- 写库前切未决话术：epoch 是永久层，一条"等你确认"会活到会话结束
+                    -- 之后的每一次召回。只切结论段（tail），用户原话是检索抓手，不动。
+                    local tail = strip_pending(last_sentence(d.a, 120), 120)
+                    line = string.format("[%d] %s →（%s）%s", i, u, dig, tail)
                 else
-                    lines[#lines + 1] = string.format("[%d] %s → %s", i, u, a)
+                    local a2 = strip_pending(a, 200)
+                    line = a2 ~= "" and string.format("[%d] %s → %s", i, u, a2)
+                        or string.format("[%d] %s", i, u)
                 end
+                if #line >= 12 then lines[#lines + 1] = line end
             end
             for _, t in ipairs(d.tools or {}) do tools_all[t] = true end
         end
@@ -921,6 +1043,35 @@ local function build_terms(query)
     return terms
 end
 
+-- 「这句话在找具体信息吗」——自动注入的唯一前置判断。
+-- 判据是查询里有没有指向**具体东西**的锚点，三条任一即算：
+--   ① terms > 2：多词组合本身就窄（「dav 播放 卡顿 HEVC」5 个 term），
+--      空话不会长成五个词；
+--   ② 回溯指代（上次/之前/后来/记得…）：用户在问旧事，旧账正是要找的东西；
+--   ③ 强标识符：带数字/下划线/点/斜线的 ASCII 词（pcf8563、VERS_1.28.2、
+--      wx.lua、/agent/turn），或 >=5 字母的长词（hevcdec、systemd）。
+-- 反例全是实测踩过的：「继续」「ok」「嗯」「push」「修复了吗」「这个改一下」
+-- 都判空话 —— 它们不指向任何东西，召回只能靠「命中某个常见词」抽签，抽中
+-- 的正是已解决的旧悬案（keybd、微信回车那些），于是模型掉头去重查。
+-- 误判代价不对称：漏注入只是这一轮少一段背景（模型还能自己 recall），
+-- 错注入是把旧任务顶到眼前这轮上，用户看见的就是「发疯一样翻旧账」。
+local RECALL_CUES = {
+    "上次", "之前", "以前", "刚才", "刚刚", "后来", "早先", "上回",
+    "上一轮", "上次那个", "当时", "那次", "记得", "说过", "提过", "结论",
+}
+local function is_vague_query(query, terms)
+    if #terms > 2 then return false end
+    local q = tostring(query or "")
+    local low = q:lower()
+    for _, cue in ipairs(RECALL_CUES) do
+        if low:find(cue, 1, true) then return false end
+    end
+    for w in low:gmatch("[%a_][%w_%.%-/]*") do
+        if #w >= 5 or w:find("%d") or w:find("[_%./%-]") then return false end
+    end
+    return true
+end
+
 -- 从记忆导入某个 session 的历史轮次（JSONL 缺失时兜底）。
 function M:session_message_count(id)
     local meta = self:session_meta(id)
@@ -1065,6 +1216,13 @@ function M:recall(query, limit, opts)
     self.stat = st
     st.calls = st.calls + 1
     local terms = build_terms(query)
+    -- 空话查询闸门（只拦自动注入；显式 recall 是模型自己在要信息，放行）。
+    -- recall 的定位是「补一段恰好需要的信息」，不是「替用户重新定义当前任务」。
+    -- 放在扫描之前：先判查询值不值得扫，判不过一趟都不跑。
+    if opts.auto and is_vague_query(query, terms) then
+        st.skipped = (st.skipped or 0) + 1
+        return {}
+    end
     local session_prefix = "/agent/session/"
     local want_session = opts.session_id and (session_prefix .. tostring(opts.session_id) .. "/") or nil
 
@@ -1102,8 +1260,8 @@ function M:recall(query, limit, opts)
     local transcript_max = tonumber(opts.transcript_max) or 1200
 
     -- 白名单判定见模块层 allowed_kind（每次 recall 按条目调用，不能在热循环里建闭包）。
-    -- epoch 排在 fact 与 working 之间：它比单轮 turn 更值钱（跨轮结论），
-    -- 但仍不该盖过人工 remember 下来的长期事实。
+    -- epoch 排在 user 与 turn 之间：跨轮合并的信息密度高于单轮 turn，但折叠文本
+    -- 时态陈旧、句子被裁过，不能压过用户原话，更不能盖过人工 remember 的 fact。
     -- kinds：显式收窄到某一层。recall(query, kind="fact") 这种指令不该被
     -- turn 的同词命中稀释——模型问「之前定的结论」，要的就是结论层。
     local kinds
@@ -1113,7 +1271,11 @@ function M:recall(query, limit, opts)
             kinds[tostring(k)] = true
         end
     end
-    local WEIGHT = { fact = 1.0, epoch = 0.85, working = 0.9, user = 0.8, turn = 0.6, trunc = 0.35 }
+    -- epoch 从 0.85 降到 0.7：它是「旧摘要」而不是结论。折叠层的文本经过首句/末句
+    -- 裁剪，句子半截、时态陈旧（写着"还没动"的事早就做完了），命中同词时不该压过
+    -- 用户原话（0.8）。降权后它仍高于单轮 turn（0.6）——跨轮合并的信息密度确实更高，
+    -- 只是不能再冒充"已经定下的结论"（那只有 fact=1.0 配得上）。
+    local WEIGHT = { fact = 1.0, working = 0.9, user = 0.8, epoch = 0.7, turn = 0.6, trunc = 0.35 }
 
     local function add(r)
         -- 目录级 /agent/working（wake 调度状态、todos 兜底）属于运行态：
@@ -1185,12 +1347,23 @@ function M:recall(query, limit, opts)
         else
             text = tostring(data.c or data.a or "")
         end
+        -- 老 epoch 是脏的：写库那次还没有 strip_pending，库里躺着大量"等你确认 /
+        -- 还没动"。改折叠逻辑只影响以后折出来的批次，已落盘的不动，等于这轮修复
+        -- 对用户当前那个会话完全失效。所以读侧再切一次（确定性、幂等）。
+        if kind == "epoch" then
+            local t2 = strip_epoch_text(text)
+            if #t2 < 12 then return end
+            text = t2
+        end
         if text == "" then return end
         if skip_text and skip_text ~= "" and text == skip_text then return end
         local tl = {}
         for _, t in ipairs(data.tags or {}) do tl[#tl + 1] = tostring(t):lower() end
         out[#out + 1] = {
             key = r.key, data = data, text = text, kind = kind,
+            -- 打标给渲染层：epoch 是"当时的摘要"，不是现在的事实。自动注入时
+            -- 每条前面挂个 (old summary)，模型才知道这句可能早就过期了。
+            old = kind == "epoch",
             ts = tonumber(data.ts),
             hay = (text .. " " .. r.key):lower(),
             tags_low = table.concat(tl, " "),
@@ -1287,9 +1460,18 @@ function M:recall(query, limit, opts)
     for _, w in ipairs(terms) do
         tstat[w].w = math.log(1 + (n + 1) / (tstat[w].df + 1))
     end
-    -- tot 是「所有 term 权重之和」，与候选条目无关，从逐条循环里提出来算一次。
-    local totw = 0
-    for _, w in ipairs(terms) do totw = totw + tstat[w].w end
+    -- tot 是「候选能命中的 term 权重之和」，与候选条目无关，从逐条循环里提出来算一次。
+    local totw, npresent = 0, 0
+    -- 分母只算「库里确实存在」的 term（df>0）。缺席的 term 一个都匹配不上，却因为
+    -- df=0 拿到最大的 IDF 权重（log(n+2) ≈ 5，常见词才 0.3），把分母撑大 10 倍：
+    -- 查 `VERS_1.28.2` 时 `vers` 不在库里、只有 `28` 命中，覆盖率算出 0.04，一条
+    -- 精确命中被自己的查询串淹掉。分母代表「这次能拿到的钱」，就不该算不存在的钱。
+    for _, w in ipairs(terms) do
+        if tstat[w].df > 0 then
+            totw = totw + tstat[w].w
+            npresent = npresent + 1
+        end
+    end
     local now = os.time()
     -- 衰减半径按 kind 分开。原先一律 30 天减半，等于把刚做的「turn 永久化」在
     -- 打分阶段又抵消掉：存了 90 天的 turn decay≈0.25，同分必被新 turn 挤掉，
@@ -1317,8 +1499,23 @@ function M:recall(query, limit, opts)
             local lenpen = it.kind == "epoch" and 1 or (1 / (1 + math.log(1 + #it.text / 600)))
             local age = it.ts and math.max(0, now - it.ts) or 0
             local decay = 1 / (1 + age / ((DECAY_DAYS[it.kind] or 30) * 86400))
-            it.score = (hits / math.max(totw, 1e-9)) * lenpen * decay * (WEIGHT[it.kind] or 1.0)
-            kept[#kept + 1] = it
+            -- hits/totw 只是「查询被覆盖的比例」，不是「这条命中值不值钱」：
+            -- 单 term 查询命中即 1.0（「继续」0.85 = WEIGHT.epoch 满格），IDF 的
+            -- 降权被归一化整块抵消 —— 越空洞的查询分数越高。下面再多乘一层绝对
+            -- 饱和：H0 是「两个中等 term」的权重和，hits 撑不起这个量就按比例缩，
+            -- 于是覆盖率低的查询（只蹭到一个常见词）拿不到高分。
+            local h0 = math.max(totw, 1e-9) * 2 / math.max(npresent, 1)
+            local sat = math.min(1, hits / h0)
+            it.score = (hits / math.max(totw, 1e-9)) * sat * lenpen * decay * (WEIGHT[it.kind] or 1.0)
+            -- 自动注入再加一道门：命中权重要撑得起「一个平均 term」，即 sat>=0.5。
+            -- 门压在 sat（覆盖率归一化后的量）而不是总分或裸覆盖率上：总分被 age/
+            -- 长度/kind 权重压扁，一条又老又长的完美命中（版本号、文件名）也只有
+            -- 0.03 分；裸覆盖率又随 term 数摊薄，5 个词的问句只命中 1 个等价于
+            -- 0.2，连真命中都被毙掉。sat 两头都照顾。
+            -- 显式 recall 不设门——那是模型点名在找，弱结果也比「没有」强。
+            if not opts.auto or sat >= (tonumber(opts.min_sat) or 0.5) then
+                kept[#kept + 1] = it
+            end
         end
     end
     out = kept
@@ -1400,6 +1597,9 @@ function M:stats()
         recall_scans = st.scans or 0,
         recall_injected = st.injected or 0,
         recall_dropped = st.dropped or 0,
+        -- 被「空话查询闸门」整轮跳过的次数：看这个才知道自动注入有多少轮
+        -- 是「什么都不给」而不是「给错了」。
+        recall_skipped = st.skipped or 0,
         del_miss = self.del_miss or 0,
     }
 end
