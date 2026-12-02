@@ -548,9 +548,11 @@ function M:schemas()
             type = "function",
             ["function"] = {
                 name = "recall",
-                description = "Search local context memory for relevant facts or past turns. "
-                    .. "kind 可把范围收窄到某一层（fact/epoch/working/turn/user）："
-                    .. "问已定结论用 fact 或 epoch，查原始表述用 turn。",
+                description = "Look up ONE specific missing fact. Not for reviewing history or "
+                    .. "progress: old turns you recall get re-pasted into context and can "
+                    .. "displace the task at hand. Only when the window truly lacks it (user "
+                    .. "said 上次/之前, or verifying an old conclusion). "
+                    .. "kind 收窄层级（fact/epoch/working/turn/user）：已定结论用 fact。",
                 parameters = {
                     type = "object",
                     properties = {

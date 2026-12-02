@@ -1270,6 +1270,21 @@ function M:recall(query, limit, opts)
         for _, k in ipairs(type(opts.kind) == "table" and opts.kind or { opts.kind }) do
             kinds[tostring(k)] = true
         end
+    elseif opts.auto then
+        -- 自动注入默认只放「提炼层」：fact（长期事实）+ working（运行态笔记）+
+        -- user（用户原话）。turn/epoch 是「当时干了什么」的旧工作记录——正是用户
+        -- 抱怨的那批东西：「一直把之前已经完成的老的记录捞出来 干扰当前进行的任务
+        -- 或者任务直接被提换了」。实测（kernel 库，auto、limit=5）噪声几乎全在
+        -- 这两层：`i2c pcf8563 时钟` → 2 turn + 3 fact 全部不相关；`dav 播放 卡顿
+        -- HEVC` → turn「换什么操作系统=>推荐 CoreELEC」「备份你妈逼=>已经改完」；
+        -- VERS_1.28.2 → 2 条 epoch 都是「第17081轮 继续 → bash: cd」。而真该出的
+        -- 命中在 fact/user 层（NAS 播放链路、用户原话「可以 拿到 ffmpeg 源码
+        -- 交叉编译？」）。分数分不开这两类（噪声 0.345 vs 真命中 0.346），所以不
+        -- 靠调阈值，靠层级：turn/epoch 留给显式 recall（模型点名要找时才动）。
+        -- LITE_RECALL_AUTO_KINDS="fact,working,user,turn,epoch" 可退回旧行为。
+        local spec = os.getenv("LITE_RECALL_AUTO_KINDS") or "fact,working,user"
+        kinds = {}
+        for k in tostring(spec):gmatch("[^,%s]+") do kinds[k] = true end
     end
     -- epoch 从 0.85 降到 0.7：它是「旧摘要」而不是结论。折叠层的文本经过首句/末句
     -- 裁剪，句子半截、时态陈旧（写着"还没动"的事早就做完了），命中同词时不该压过
@@ -1524,6 +1539,21 @@ function M:recall(query, limit, opts)
         if (a.ts or 0) ~= (b.ts or 0) then return (a.ts or 0) > (b.ts or 0) end
         return a.key > b.key
     end)
+    -- 绝对分底线（只拦自动注入）：sat 门看的是「查询词在库里被覆盖了多少」，不看
+    -- 「这条命中本身值不值」。所以只要不是空话，名额就一定被塞满——真实回归：用户
+    -- 问「recall 对上下文的干扰修复了吗…」时注入了 3 条老 epoch/turn，score
+    -- 0.10/0.09/0.08，全是已完成的旧任务，正是「把老记录捞出来干扰当前任务」。
+    -- 同样是 auto，真该命中的查询 top 分是 0.24~0.52（VERS_1.28.2 0.42、
+    -- i2c pcf8563 0.35、hevcdec 解码链路 0.52），档位差一个数量级，用绝对值切
+    -- 就够了：矮子里拔将军的场合宁可一条都不给，模型反正还有显式 recall。
+    if opts.auto then
+        local floor = tonumber(opts.min_score) or tonumber(os.getenv("LITE_RECALL_MIN_SCORE") or "")
+        if not floor then floor = 0.15 end
+        if #out == 0 or out[1].score < floor then
+            st.skipped = (st.skipped or 0) + 1
+            return {}
+        end
+    end
     if #out > limit then
         for i = #out, limit + 1, -1 do table.remove(out, i) end
     end

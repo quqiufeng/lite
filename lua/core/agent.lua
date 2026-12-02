@@ -859,7 +859,22 @@ function M:request_messages(text, stream, opts)
     local drop_first = self:drop_first()
     -- 丢弃优先时硬线就设在触发线：不做有损摘要，超了直接从最新往回装。
     local ceiling = drop_first and c:trigger() or math.floor(c.budget * 2)
-    if used > ceiling then
+    -- [缓存] 轮内不裁：工具循环里前沿一挪，后面每次请求都要把整段历史重付一遍。
+    -- 尾巴本来就在增长（新内容反正要付），可「挪前沿」是白付 —— 每个 tool 步都挪，
+    -- 一轮就白付好几次。改成只在这两个时机裁：
+    --   1. 用户轮**第一次**请求（inject=true）：这条请求本来就要换尾（召回块+时钟），
+    --      前缀断开在这里最便宜；
+    --   2. 真撞硬墙（used > 0.98×budget）：不裁就超模型上下文，只能付。
+    -- 代价是轮内窗口更大、prompt 更长（缓存命中便宜，未命中才贵），换裁次减少。
+    -- 实测（sim4=真实 request_messages 路径，40 轮×8 步，真实 schema 46641）：
+    --   现状 320 请求裁 56 次（17.5%，与 miss_ring 真实比例 4/24 吻合）；
+    --   改后同一序列裁 7 次（2.2%），均 prompt 85403→90332（+5.8%，这部分是
+    --   缓存命中价；峰值仍由 0.98 硬线兜住，不到 budget）。
+    -- miss_ring 真实 usage：裁那几条 miss 12863/15748，正常 tail 只有 200~2300 ——
+    -- 17% 的请求吃掉约六成 miss token，所以压的是这个。
+    local hard_line = math.floor(c.budget * 0.98)
+    local defer_trim = (os.getenv("LITE_TRIM_TURN") or "1") ~= "0"
+    if used > ceiling and (inject or not defer_trim or used > hard_line) then
         local trimmed, dropped
         -- 保留比例：LITE_KEEP_RATIO（0.3~0.95），默认丢弃优先 0.6（丢约 40% 历史）。
         local keep = tonumber(os.getenv("LITE_KEEP_RATIO") or "")
