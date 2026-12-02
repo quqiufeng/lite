@@ -64,6 +64,10 @@ local C = {
     -- 触发前缀；默认全收（微信模式的语义 = 手机发什么就跑什么）。要收窄就 "--prefix #lite"，
     -- 语义钉在 wx_watch.lua 的 M.PREFIX/has_trigger（单测也在那边）。
     prefix = "", chat = "文件传输助手", tag = "lite:",
+    -- 同一个会话的英文名。微信英文界面里它显示 "File Transfer"，按中文名搜会 OCR 比对不上
+    -- 直接报「候选面板没看到该名字」。中文名切不成就用别名再试一次 —— 还是同一个会话，
+    -- 只操作「文件传输助手」，不碰任何别的联系人。
+    chat_alias = "file trans",
     once = false, dry = false, raise = true, hide = true,
     -- 唯一的一条去重：兜底强检进来、最新一条跟上次派过的**一模一样**时多久之内不重跑。
     -- 只防「别的会话在闪 → 我们进去却只看到老指令」这一种误重放；用户重发同一句话过了
@@ -96,6 +100,7 @@ do
         elseif a == "--force-every" then C.force_every = tonumber(v); i = i + 2
         elseif a == "--prefix" then C.prefix = v; i = i + 2
         elseif a == "--chat" then C.chat = v; i = i + 2
+        elseif a == "--chat-alias" then C.chat_alias = v; i = i + 2
         elseif a == "--tag" then C.tag = v; i = i + 2
         elseif a == "--same-after" then C.same_after = tonumber(v); i = i + 2
         elseif a == "--cwd" then C.cwd = v; i = i + 2
@@ -308,6 +313,10 @@ local function open_chat()
     if not wx then return false, "找不到 helper/wechat.lua，无法切会话" end
     take_focus()        -- open 要往搜索框打字，这一步必须真焦点（收尾 hide_idle 还回去）
     local ok, err = pcall(wx.run, { action = "open", name = C.chat, background = false })
+    if not ok and C.chat_alias and C.chat_alias ~= C.chat then
+        log("切「%s」失败（%s），改用英文名「%s」再试", C.chat, tostring(err), C.chat_alias)
+        ok, err = pcall(wx.run, { action = "open", name = C.chat_alias, background = false })
+    end
     if not ok then return false, "切「" .. C.chat .. "」失败：" .. tostring(err) end
     chat_ready = true
     return true
@@ -558,7 +567,9 @@ local function fix_geom()
     local wx = wechat_lib()
     if not wx then return false, "找不到 helper/wechat.lua，几何救不回来" end
     take_focus()
-    pcall(wx.run, { action = "open", name = C.chat, background = false })
+    if not pcall(wx.run, { action = "open", name = C.chat, background = false }) and C.chat_alias then
+        pcall(wx.run, { action = "open", name = C.chat_alias, background = false })
+    end
     sleep(600)
     return geom_ok()
 end
