@@ -3,7 +3,7 @@
 > 目标：让热路径真的被 JIT 编译，并且**只在有收益的地方**改代码。
 > 本文件倍率都是本机实测，跑法见 §6，可原样复现。标 `[static]` 的是抄来的结论，没在本地验。
 > **版本**：主体数据在 `LuaJIT 2.1.1780076327`（上游）上测得；lite 自 2026-11-14 起改用
-> `openresty/luajit2` 的 `v2.1-agentzh`（`2.1.1793955606`），差异与复测见 §4.1。
+> `openresty/luajit2` 的 `v2.1-agentzh`（`2.1.1795966072`），差异与复测见 §4.1。
 
 ---
 
@@ -166,7 +166,7 @@ print(log:match("NYI: ([^%]]*)"))   -- 有 abort 就能拿到原因
 
 流传最广的中文资料（OpenResty 1.5.8.1 时代，`2.1.0-alpha`）断言
 `pairs` / `string.gmatch` / `string.gsub` / `string.match` / `table.sort` / `unpack` 是 NYI。
-**在本机 `2.1.1780076327`（上游）与 `2.1.1793955606`（openresty fork）上均已能缝合或录制**，实测：
+**在本机 `2.1.1780076327`（上游）与 `2.1.1795966072`（openresty fork）上均已能缝合或录制**，实测：
 
 ```
 pairs     trace×2  1.97×      （旧文：no）
@@ -453,7 +453,7 @@ print(b / a)   -- 这才是「加热收益」
 
 | 项 | 值 |
 |---|---|
-| LuaJIT 版本 | `2.1.1793955606`（openresty/luajit2 `v2.1-agentzh`，tag `v2.1-20261107`，`version_num=20199`） |
+| LuaJIT 版本 | `2.1.1795966072`（openresty/luajit2 `v2.1-agentzh` rolling，`version_num=20199`） |
 | bundled 路径 | `~/.local/share/lite/third_party/luajit/src/` |
 | 包装器 | `./tools/lite-lua` |
 | 默认阈值 | `hotloop=56` `hotexit=10` `hotcall` |

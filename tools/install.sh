@@ -100,6 +100,67 @@ chmod +x "$APP/tools/lite" "$APP/tools/lite-lua" "$APP/tools/run.sh"
 ln -sf "$APP/tools/lite" "$BIN/lite"
 ln -sf "$APP/tools/lite-lua" "$BIN/lite-lua"
 
+# 全局解释器（可选）：LITE_INSTALL_LUAJIT=1|global 把包里那份 luajit 装成系统级的
+# /usr/local/bin/luajit（LITE_LUAJIT_PREFIX 可改前缀）。默认不碰 /usr/local —— 那是
+# 别人的地盘，而且 x86 包里的二进制在 arm 上根本跑不动。
+# 布局与 `make install PREFIX=/usr/local` 对齐，三样东西成套：
+#   bin/luajit -> luajit-2.1.<relver>   解释器（静态链 libluajit，无需 LD_LIBRARY_PATH）
+#   share/luajit-2.1/jit/*.lua          require("jit.v"|"jit.vmdef") 要用；与二进制**必须
+#                                       同批**，混进系统旧 share 会 "LuaJIT core/library
+#                                       version mismatch"（实测，tools/lite-lua 也为此把包内
+#                                       路径排在 LUA_PATH 最前）
+#   include/luajit-2.1/*.h              C API：gcc -I/usr/local/include -lluajit-5.1
+# 架构先按 ELF e_machine 验一遍：不对就跳过而不是 exec（exec format error 一堆噪声）。
+if [ "${LITE_INSTALL_LUAJIT:-0}" = "1" ] || [ "${LITE_INSTALL_LUAJIT:-0}" = "global" ]; then
+    _lj="$APP/third_party/luajit/src/luajit"
+    _ljdir="$APP/third_party/luajit"
+    _p="${LITE_LUAJIT_PREFIX:-/usr/local}"
+    _m=""
+    [ -f "$_lj" ] && _m="$(od -An -tu1 -j18 -N2 "$_lj" | awk '{print $1}')"
+    case "$(uname -m)" in
+        aarch64|arm64) _want=183 ;;
+        x86_64|amd64)  _want=62 ;;
+        *)             _want="" ;;
+    esac
+    if [ ! -f "$_lj" ]; then
+        echo "luajit:     包里没有解释器（third_party/luajit/src/luajit 缺失）→ 跳过全局安装"
+        echo "            要它进包：tools/cross.sh --luajit（交叉）或本机 make（原生）"
+    elif [ -n "$_want" ] && [ "$_m" != "$_want" ]; then
+        echo "luajit:     包内 e_machine=${_m:-?}、本机 $(uname -m) → 跳过全局安装"
+    elif ! mkdir -p "$_p/bin" 2>/dev/null || [ ! -w "$_p/bin" ]; then
+        echo "luajit:     $_p/bin 不可写（要 root）→ 跳过全局安装"
+    else
+        _rel="$(cat "$_ljdir/.relver" 2>/dev/null || true)"
+        if [ -n "$_rel" ]; then _name="luajit-2.1.$_rel"; else _name="luajit"; fi
+        _prev="$(readlink "$_p/bin/luajit" 2>/dev/null || true)"
+        install -m 0755 "$_lj" "$_p/bin/$_name"
+        ln -sf "$_name" "$_p/bin/luajit"
+        [ -n "$_prev" ] && [ "$_prev" != "$_name" ] &&
+            echo "luajit:     原 $_p/bin/luajit -> $_prev 已被替换（旧目标本身没动）"
+        if [ -d "$_ljdir/src/jit" ]; then
+            install -d "$_p/share/luajit-2.1/jit"
+            install -m 0644 "$_ljdir"/src/jit/*.lua "$_p/share/luajit-2.1/jit/"
+        fi
+        if [ -d "$_ljdir/src" ]; then
+            install -d "$_p/include/luajit-2.1"
+            install -m 0644 "$_ljdir"/src/*.h "$_p/include/luajit-2.1/" 2>/dev/null || true
+            install -m 0644 "$_ljdir"/src/lua.hpp "$_p/include/luajit-2.1/" 2>/dev/null || true
+        fi
+        echo "luajit:     $_p/bin/luajit -> $_name ($("$_p/bin/luajit" -v 2>/dev/null | head -1))"
+        # 共享库（C API / 被 embed 时用）：命名与 `make install` 一致，
+        # 目标机装过系统 luajit 也走 /usr/local/lib 优先，ldconfig 才认。
+        _ljs="$(ls "$_ljdir"/src/libluajit.so 2>/dev/null || true)"
+        if [ -n "$_ljs" ] && [ -n "$_rel" ]; then
+            install -d "$_p/lib"
+            install -m 0755 "$_ljs" "$_p/lib/libluajit-5.1.so.2.1.$_rel"
+            ln -sf "libluajit-5.1.so.2.1.$_rel" "$_p/lib/libluajit-5.1.so.2"
+            ln -sf "libluajit-5.1.so.2.1.$_rel" "$_p/lib/libluajit-5.1.so"
+            command -v ldconfig >/dev/null 2>&1 && ldconfig 2>/dev/null || true
+            echo "luajit:     $_p/lib/libluajit-5.1.so.2.1.$_rel（-I$_p/include/luajit-2.1 -lluajit-5.1）"
+        fi
+    fi
+fi
+
 echo "installed: $BIN/lite"
 echo "config:    ~/.config/lite/config.lua (not touched)"
 echo "note:      已在运行的 lite 仍用旧代码，需退出重启才生效"

@@ -147,8 +147,11 @@ if [ "$WITH_LUAJIT" = 1 ]; then
         make -C "$LJ_OUT" clean >/dev/null 2>&1 || true
         # CROSS 是 LuaJIT Makefile 认的工具前缀；TARGET_SYS 决定 jit 目标，
         # HOST_CC 编 buildvm 这种要在宿主上跑的工具，两者不能混（混了 buildvm 就跑不动）。
+        # CC 必须是裸名 `gcc`：LuaJIT 的规则是 `$(CROSS)$(CC)`（src/Makefile:207），
+        # 这里再写 "${TOOLCHAIN}-gcc" 就拼成 aarch64-linux-gnu-aarch64-linux-gnu-gcc，
+        # 探测架构的那行 $(TARGET_CC) -E 直接失败 → "Unsupported target architecture"。
         make -C "$LJ_OUT" -j"$JOBS" \
-             HOST_CC="gcc" CC="${TOOLCHAIN}-gcc" CROSS="${TOOLCHAIN}-" \
+             HOST_CC="gcc" CC="gcc" CROSS="${TOOLCHAIN}-" \
              TARGET_SYS=Linux TARGET_FLAGS="-DLUAJIT_TARGET=LUAJIT_ARCH_${ARCH}"
         m="$(elf_machine "$LJ_OUT/src/luajit" || true)"
         if [ "$m" = "$WANT_MACHINE" ]; then

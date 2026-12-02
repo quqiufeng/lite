@@ -33,6 +33,7 @@ usage() {
   --jobs N               并行度（默认 nproc）
   --clean                先删产物目录（cmake 缓存残留是「绿着错架构」的头号原因）
   --luajit               顺带交叉编 LuaJIT 到 build-arm64/luajit（慢，包要自带解释器才需要）
+                         配合 --deploy 时还会把它装成目标机 /usr/local/bin/luajit（全局解释器）
   --package              编完顺带打包成 dist/lite-linux-<arch>.tar.gz
   --deploy HOST          打包后 scp + 远端 tools/install.sh 覆盖安装（会动目标机）
   --lua-only             跳过编译与打包，只把本机 lua/ 和 helper/ 里的 *.lua 送到
@@ -238,13 +239,19 @@ if [ "$DO_PACKAGE" = 1 ] || [ -n "$DEPLOY_HOST" ]; then
 fi
 
 if [ -n "$DEPLOY_HOST" ]; then
+    # --luajit 才把解释器装成目标机全局的 /usr/local/bin/luajit（需 root：目标机通常是 root）。
+    # 没 --luajit 时包里那份是宿主 x86（package.sh 会剔掉），install.sh 那边也会按
+    # e_machine 拦住，这里不给开关就不会去碰 /usr/local。
+    _lj_opt=""
+    [ "$WITH_LUAJIT" = 1 ] && _lj_opt="LITE_INSTALL_LUAJIT=global"
     echo "build_arm64: 部署到 $DEPLOY_HOST（覆盖安装，会重启才生效）"
     scp -q "$PKG" "$DEPLOY_HOST:/root/" 
     ssh "$DEPLOY_HOST" "set -e; cd /root
         rm -rf lite-linux-$DIST_ARCH
         tar xzf lite-linux-$DIST_ARCH.tar.gz
-        ./lite-linux-$DIST_ARCH/tools/install.sh | tail -3
-        ~/.local/bin/lite --version"
+        $_lj_opt ./lite-linux-$DIST_ARCH/tools/install.sh | grep -E 'installed:|luajit:|units:'
+        ~/.local/bin/lite --version
+        if [ -n '$_lj_opt' ]; then command -v luajit && luajit -v | head -1; fi"
 fi
 
 echo "build_arm64: 完成。"

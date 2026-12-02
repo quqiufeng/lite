@@ -320,8 +320,16 @@ ORT **默认不随包**（体积）；不带时目标机须自备（`/usr/lib` �
 ./build_arm64.sh --fetch-sysroot root@<盒子>            # 只要 .so，不打包
 ./build_arm64.sh --clean --package --deploy root@<盒子> # 编 + 打包 + 覆盖安装
 ./build_arm64.sh --arch armv7 --luajit                  # armv7 / 顺带带上交叉编的 LuaJIT
+./build_arm64.sh --luajit --deploy root@<盒子>           # 交叉编的解释器进包，并装成目标机全局 /usr/local/bin/luajit
 ./build_arm64.sh --lua-only --deploy root@<盒子>         # 只改了 Lua：跳编译，2s 送 *.lua 再按需重启 serve
 ```
+
+`--luajit` 交叉编出的解释器（`build-arm64/luajit/src/luajit`，e_machine=183）会随包进
+`third_party/luajit/src/`；`--deploy` 时额外以 `LITE_INSTALL_LUAJIT=global` 跑 install.sh，把它装成
+目标机的全局解释器：`/usr/local/bin/luajit`(+`luajit-2.1.<relver>`)、`/usr/local/share/luajit-2.1/jit/`
+（`require("jit.v")` 要用，必须与二进制同批）、`/usr/local/lib/libluajit-5.1.so.2.*` + 头文件
+（`-I/usr/local/include/luajit-2.1 -lluajit-5.1`）。install.sh 会先按 ELF `e_machine` 比对本机架构，
+不符（拿 x86 包在 arm 上装）或 `/usr/local/bin` 不可写就跳过并说明，不会 exec 出 `exec format error`。
 
 `--lua-only` 只搬 `.lua`（`lua/` + `helper/`，排除 `app_*_map.lua`），**不搬 `.so`/`.json`**：目标机上
 `helper/*.so` 是那块板子自己编的 arm64 二进制，本机同名文件是 x86 的，整目录同步会覆盖成「加载成功、

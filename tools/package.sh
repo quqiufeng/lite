@@ -402,11 +402,18 @@ if [ -d "$LUAJIT_SRC" ]; then
 fi
 # 同上：宿主编过的 luajit 树留满 src/*.o、src/host/、src/*.a。交叉包里这些既跑不了
 # 也编不出（host/ 是宿主编出来的 buildvm 中间件），纯涨体积，只留 src/jit/*.lua 与头。
+# libluajit.so 例外：它是产物不是中间件（`make install` 会把它装成
+# /usr/local/lib/libluajit-5.1.so.2.*），--luajit 装全局解释器时要一起给；架构不符的
+# 那份（宿主编的 x86）照删，判据同上面那个二进制。
 if [ "$CROSS_PKG" = 1 ]; then
     _ljd="$DIST/third_party/$(basename "$LUAJIT_SRC")"
     if [ -d "$_ljd/src" ]; then
         rm -rf "$_ljd/src/host"
-        find "$_ljd/src" -maxdepth 1 -type f \( -name '*.o' -o -name '*.a' -o -name '*.so' \) -delete
+        for _s in "$_ljd"/src/*.so; do
+            [ -f "$_s" ] || continue
+            [ "$(_elf_machine "$_s" || true)" = "$WANT_MACHINE" ] || rm -f "$_s"
+        done
+        find "$_ljd/src" -maxdepth 1 -type f \( -name '*.o' -o -name '*.a' \) -delete
     fi
 fi
 
