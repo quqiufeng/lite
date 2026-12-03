@@ -271,6 +271,17 @@ if [ -f "$ROOT/helper/asrsrc/asrd.c" ] && [ -f "$ROOT/helper/ocrsrc/ocrd.c" ]; t
             echo "package: [WARN] 缺 sherpa-onnx/onnxruntime 运行库（找的是 ${VOICE_LIB_DIR:-<未设>}）" >&2
             echo "         只编 asrctl/lite-rms，asrd/ttsd/ocrd 不进包；要全编就：" >&2
             echo "         LITE_VOICE_LIB=/path/to/lib LITE_ORT_INC=/path/to/onnxruntime/include ./tools/package.sh" >&2
+            # 交叉包降级成「没有语音/OCR」= 少 11MB、打包全程绿灯、盒子上 asrd/ttsd/ocrd
+            # 根本不存在（2026-12-04 实测：漏传 LITE_SYSROOT，19M 的包缩成 8.3M，只有一条
+            # WARN 混在几十行输出里）。交叉包是给盒子发的，缺语音就等于发了个残包，当场失败。
+            # 本机包放行：同机通常能从 /usr/lib 或 <app>/lib 找到，缺了也不影响自用。
+            if [ "$CROSS_PKG" = 1 ]; then
+                echo "package: [FAIL] 交叉包缺语音/OCR 运行库，asrd/ttsd/ocrd 编不出来" >&2
+                echo "         交叉打包要显式给 sysroot（含 opt/voice/lib 与 usr/include/onnxruntime）：" >&2
+                echo "         LITE_SYSROOT=\$HOME/arm64-sysroot LITE_BUILD_DIR=$ROOT/build-arm64 \\" >&2
+                echo "         LITE_DIST_ARCH=arm64 LITE_DIST_WITH_ORT=1 ./tools/package.sh" >&2
+                exit 1
+            fi
         fi
         echo "package: 编语音/OCR 二进制（$_vcc → ${DIST#$ROOT/}/bin）：$_vtargets"
         if CC="$_vcc" BIN="$DIST/bin" LIB="$DIST/lib" \
