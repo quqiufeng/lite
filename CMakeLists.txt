@@ -214,10 +214,17 @@ if(EXISTS "${LITE_CS_TOKENIZERS_DIR}/libtokenizers_c.a" AND LITE_CS_JANSSON_LIB 
         ${LITE_CS_TOKENIZERS_DIR}/libonig.a
         -Wl,--end-group
     )
+    # BUILD_WITH_INSTALL_RPATH：它链了同树的 lite_cache，CMake 默认会把自己 build 树目录
+    # 追加进 BUILD_RPATH，于是源码树里那份 RUNPATH 永远是
+    # `$ORIGIN:/home/<谁>/.../build` —— 装到别处后那个绝对路径不存在倒无害，但它在
+    # $ORIGIN 之后仍是个可写目录：别人先在里面搁一份同名 .so 就能劫持 dlopen。
+    # 这里依赖全在同一目录（lite_cache 也在 $ORIGIN 下），build 与 install 的 RUNPATH
+    # 本就该一致，钉成 $ORIGIN 即可，不必让 cmake 代劳拼绝对路径。
     set_target_properties(lite_codesearch PROPERTIES
         LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
         OUTPUT_NAME lite_codesearch
         LINKER_LANGUAGE CXX
+        BUILD_WITH_INSTALL_RPATH TRUE
         BUILD_RPATH "$ORIGIN"
         INSTALL_RPATH "$ORIGIN")
 else()
