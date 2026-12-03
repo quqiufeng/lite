@@ -12,7 +12,7 @@
 #   LITE_SERVE_PORT  默认 8765
 #   LITE_SERVE_DIR   workdir + 日志 + pid + .stop，默认 $HOME/.local/share/lite-serve
 #                    （serve 持该目录的 mem.lock，所以别跟别的实例共用目录）
-#   LITE_BIN         lite 可执行文件，默认 `command -v lite` 再退 $HOME/.local/bin/lite
+#   LITE_BIN         lite 可执行文件，默认 $ROOT/tools/lite（同树优先）→ 再退 command -v lite / $HOME/.local/bin/lite
 #   LITE_SERVE_BACKOFF  非 reboot 退出的重起间隔秒，默认 5
 #
 # 为什么不用 systemd：AGENTS.md 禁 systemd --user；这里用 setsid + 自监督循环，等价效果。
@@ -30,8 +30,12 @@ STOPF="$DIR/.stop"
 LOOPLOCK="$DIR/loop.lock"
 BACKOFF="${LITE_SERVE_BACKOFF:-5}"
 
+# 同树优先：装了 /opt/lite 又装过 ~/.local/share/lite 时，`command -v lite` 会命中
+# 旧那份（PATH 里的 ~/.local/bin/lite 指旧目录），于是「unit 挂在 /opt/lite 下、跑的是
+# 旧安装」——表现为新 .so 明明编好了却报 not built。所以先认 $ROOT/tools/lite。
 lite_bin() {
     if [ -n "${LITE_BIN:-}" ]; then echo "$LITE_BIN"; return; fi
+    if [ -x "$ROOT/tools/lite" ]; then echo "$ROOT/tools/lite"; return; fi
     command -v lite 2>/dev/null && return
     echo "$HOME/.local/bin/lite"
 }

@@ -72,6 +72,9 @@ Type=simple
 User=$u
 Environment=HOME=$home
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# 钉死本棵树的入口：机器上若有第二份安装（如 ~/.local/share/lite），
+# 不写这行 serve_up.sh 会按 PATH 命中旧那份，unit 挂在 $ROOT 下却跑旧二进制。
+Environment=LITE_BIN=$LITE_BIN
 Environment=LITE_SERVE_HOST=$HOST
 Environment=LITE_SERVE_PORT=$PORT
 Environment=LITE_SERVE_DIR=$dir
