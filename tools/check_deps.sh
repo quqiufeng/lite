@@ -238,11 +238,18 @@ esac
 # codesearch（可选）：语义搜索需要 tokenizers-cpp 静态库、ONNX Runtime、Jina 模型。
 # 词法/符号/调用图/数据流只需要 ctags + jansson；缺 tokenizers 时 CMake 会跳过
 # lite_codesearch target，helper/lens.lua 不可用但其余功能不受影响。
-CS_TOK="${LITE_CS_TOKENIZERS_DIR:-$ROOT/third_party/codesearch/lib/tokenizers-cpp}"
+# 静态库按架构分目录（lib/tokenizers-cpp vs lib/tokenizers-cpp-aarch64），选目录的逻辑
+# 在 CMakeLists.txt:151；这里跟着 uname 报本机该用哪份，别让人对着 x86 的 .a 猜。
+CS_TOK_SUFFIX=""
+case "$(uname -m)" in
+    aarch64|arm64) [ -d "$ROOT/third_party/codesearch/lib/tokenizers-cpp-aarch64" ] && CS_TOK_SUFFIX="-aarch64" ;;
+esac
+CS_TOK="${LITE_CS_TOKENIZERS_DIR:-$ROOT/third_party/codesearch/lib/tokenizers-cpp$CS_TOK_SUFFIX}"
 if [ -f "$CS_TOK/libtokenizers_c.a" ]; then
     echo "[OK]   codesearch tokenizers $CS_TOK"
 else
     echo "[INFO] codesearch tokenizers missing ($CS_TOK/libtokenizers_c.a) → lite_codesearch 不构建"
+    echo "       （交叉编：third_party/codesearch/tools/build-tokenizers.sh --arch aarch64）"
 fi
 if [ -f /usr/include/jansson.h ] || pkg-config --exists jansson 2>/dev/null; then
     echo "[OK]   jansson  $(pkg-config --modversion jansson 2>/dev/null || echo present)"

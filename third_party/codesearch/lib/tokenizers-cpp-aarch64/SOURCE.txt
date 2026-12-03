@@ -1,0 +1,6 @@
+tokenizers-cpp
+repo: https://github.com/mlc-ai/tokenizers-cpp
+commit: c586c52f93f7b060753bd2388eb96a105cb7374d
+target: aarch64
+built: 2026-12-03T15:34:11Z
+host: x86_64

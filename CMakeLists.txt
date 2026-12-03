@@ -147,14 +147,29 @@ endif()
 # 语义搜索需要 tokenizers-cpp 静态库与 ONNX Runtime（运行期 dlopen）。
 # 默认路径可用 -DLITE_CS_TOKENIZERS_DIR=... 覆盖；找不到就跳过该 target，
 # 词法/符号/上下文查询仍可由 lite_cache + helper 提供。
-set(_LITE_CS_TOK_LOCAL "${CMAKE_CURRENT_SOURCE_DIR}/third_party/codesearch/lib/tokenizers-cpp")
+# 静态库按**目标架构**分目录：tokenizers-cpp（x86_64）、tokenizers-cpp-aarch64。
+# 架构不符不会在链接期报错——ld 拿到别架构的 .a 可能照收，出个 exec format error 的 .so，
+# 或者干脆「链接成功、运行时炸」。所以这里按 CMAKE_SYSTEM_PROCESSOR 选目录，
+# 选不到就让 target 缺席（下面 else 会 message），绝不拿别的架构凑数。
+# 交叉编 tokenizers-cpp 见 third_party/codesearch/tools/build-tokenizers.sh --cross aarch64。
+set(_LITE_CS_TOK_BASE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/codesearch/lib")
+set(_LITE_CS_TOK_LOCAL "${_LITE_CS_TOK_BASE}/tokenizers-cpp")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$"
+   AND EXISTS "${_LITE_CS_TOK_BASE}/tokenizers-cpp-aarch64/libtokenizers_c.a")
+    set(_LITE_CS_TOK_LOCAL "${_LITE_CS_TOK_BASE}/tokenizers-cpp-aarch64")
+endif()
 set(LITE_CS_TOKENIZERS_DIR "${_LITE_CS_TOK_LOCAL}" CACHE PATH
     "Directory containing libtokenizers_c.a and friends")
-# 旧 cache 可能还指向 /opt/my_db；仓库已自带静态库，自动切回本地。
-if(LITE_CS_TOKENIZERS_DIR STREQUAL "/opt/my_db/lib/tokenizers-cpp"
+# 旧 cache 可能还指着 /opt/my_db，或上一轮交叉编残留的另一个架构目录：只要不是本轮算出的
+# 目录（而那份确实存在），就切回来。别的自定义路径不动。
+if(NOT "${LITE_CS_TOKENIZERS_DIR}" STREQUAL "${_LITE_CS_TOK_LOCAL}"
    AND EXISTS "${_LITE_CS_TOK_LOCAL}/libtokenizers_c.a")
-    set(LITE_CS_TOKENIZERS_DIR "${_LITE_CS_TOK_LOCAL}" CACHE PATH
-        "Directory containing libtokenizers_c.a and friends" FORCE)
+    set(_LITE_CS_TOK_KNOWN "/opt/my_db/lib/tokenizers-cpp"
+        "${_LITE_CS_TOK_BASE}/tokenizers-cpp" "${_LITE_CS_TOK_BASE}/tokenizers-cpp-aarch64")
+    if(LITE_CS_TOKENIZERS_DIR IN_LIST _LITE_CS_TOK_KNOWN)
+        set(LITE_CS_TOKENIZERS_DIR "${_LITE_CS_TOK_LOCAL}" CACHE PATH
+            "Directory containing libtokenizers_c.a and friends" FORCE)
+    endif()
 endif()
 set(LITE_CS_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/codesearch/include")
 find_path(LITE_CS_JANSSON_INCLUDE jansson.h)

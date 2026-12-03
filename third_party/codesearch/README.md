@@ -10,13 +10,14 @@
 | `include/onnxruntime_c_api.h` | ONNX Runtime 1.20.1 | 编译期头文件；运行期仍 `dlopen` `LITE_ORT_LIB` |
 | `include/tokenizers-cpp/tokenizers_c.h` | tokenizers-cpp | tokenizer C API 头文件 |
 | `include/tokenizers-cpp/tokenizers_cpp.h` | tokenizers-cpp | C++ API 头文件 |
-| `lib/tokenizers-cpp/libtokenizers_c.a` | tokenizers-cpp（预编译） | Rust tokenizers 静态库 |
+| `lib/tokenizers-cpp/libtokenizers_c.a` | tokenizers-cpp（预编译） | Rust tokenizers 静态库（**x86_64**） |
 | `lib/tokenizers-cpp/libtokenizers_cpp.a` | 同上 | C++ 封装 |
 | `lib/tokenizers-cpp/libsentencepiece.a` | 同上 | SentencePiece |
 | `lib/tokenizers-cpp/libonig.a` | 同上 | Oniguruma（tokenizers 正则） |
 | `lib/tokenizers-cpp/LICENSE` | tokenizers-cpp | 上游许可证 |
+| `lib/tokenizers-cpp-aarch64/*.a` | 本仓库交叉编 | 同四个库的 **aarch64** 版本（盒子发布包用） |
 | `tokenizers-cpp/` | 上游固定 commit | 完整源码 + sentencepiece/msgpack 子模块（可离线重建） |
-| `tools/build-tokenizers.sh` | 本仓库脚本 | 从仓库内源码重建上述 `.a` |
+| `tools/build-tokenizers.sh` | 本仓库脚本 | 从仓库内源码重建上述 `.a`（`--arch aarch64` 交叉编） |
 | `plugins/typescript-indexer/` | `/opt/my_db/plugins/typescript-indexer/` | tree-sitter TS/JS 切块插件；二进制已预编译，`plugin.json` 用相对 `command` |
 
 这些 `.a` 在链接时被静态并入 `build/liblite_codesearch.so`，所以**运行时不需要**
@@ -39,6 +40,9 @@
 
 - tokenizers 静态库：`./third_party/codesearch/tools/build-tokenizers.sh`
   （默认用仓库内源码；也可 `TOKENIZERS_CPP_SRC=外部源码`），完成后重新 `./tools/build.sh`。
+- 交叉编（盒子/arm64）：`./third_party/codesearch/tools/build-tokenizers.sh --arch aarch64`
+  → 产物落 `lib/tokenizers-cpp-aarch64/`，`CMakeLists.txt` 按 `CMAKE_SYSTEM_PROCESSOR` 自动选目录，
+  架构不对会在脚本尾部被 `ar x` + `file` 探针拦住（不会静默把 x86 的 `.a` 塞进 arm64 包）。
 - TypeScript 插件：在 `plugins/typescript-indexer/` 下 `make`（需要
   `/opt/tree-sitter` 与 `/opt/tree-sitter-typescript`），或直接替换
   `bin/typescript-indexer`。
