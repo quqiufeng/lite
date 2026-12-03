@@ -29,6 +29,8 @@ usage() {
   --luajit               顺带把 bundled LuaJIT 交叉编到 build-arm64/luajit（可选，慢）
   -h, --help
 产物校验：出 .so 后逐个读 ELF e_machine，不是 183 就当场失败（不等目标机 exec format error）。
+顶层 helper/*.c（cgrep/perfprobe 这类纯 libc 插件）也顺带交叉编到 <build-dir>/helper/，
+package.sh 收进包里 —— 目标机不必再 gcc。asrsrc/ttssrc/ocrsrc 链 ORT/sherpa，不在此列。
 EOF
 }
 
@@ -95,11 +97,25 @@ fi
 export PKG_CONFIG_SYSROOT_DIR="$SYSROOT"
 export PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/aarch64-linux-gnu/pkgconfig:$SYSROOT/usr/share/pkgconfig"
 
+# configure 输出要留一份：条件跳过的 target（缺库缺头）不会报错，只在 configure
+# 时打一行 STATUS。不留档就只剩「包里少一个 .so」这个结果，查不出为什么。
+mkdir -p "$BUILD_DIR"
+CONFIGURE_LOG="$BUILD_DIR/configure.log"
 cmake -S "$ROOT" -B "$BUILD_DIR" \
       -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_TOOLCHAIN_FILE="$ROOT/tools/$TCF" \
-      -DLITEHTML_ROOT="$LITEHTML_ROOT"
+      -DLITEHTML_ROOT="$LITEHTML_ROOT" 2>&1 | tee "$CONFIGURE_LOG"
 cmake --build "$BUILD_DIR" -j"$JOBS"
+
+# 缺件对账：下面的 e_machine 循环只遍历**已存在**的 .so，被条件跳过的 target
+# 根本不在循环里 —— arm64 包就这么整只漏掉过 liblite_codesearch.so，目标机上
+# 一切 require("ffi.codesearch") 的 helper 静默变哑。跳过原因从 configure.log 捞。
+if grep -q "lite_codesearch disabled:" "$CONFIGURE_LOG" 2>/dev/null; then
+    printf 'cross: [WARN] 未编 lite_codesearch（%s）\n' \
+        "$(grep -m1 'lite_codesearch disabled:' "$CONFIGURE_LOG" | cut -d: -f2- | sed 's/^ *//')" >&2
+    echo "        影响：目标机 lens 等依赖 lua/ffi/codesearch.lua 的 helper 会报 not found" >&2
+    echo "        修：把目标架构的 libjansson（头+库）与 tokenizers 静态库放进 sysroot" >&2
+fi
 
 # ---------------- 产物架构对账 ----------------
 # 交叉编译最贵的错是「编出来了、跑不了」：cmake 缓存里残留宿主编译器、或某个 .so
@@ -131,6 +147,38 @@ if [ "$n" = 0 ]; then
     exit 1
 fi
 [ "$bad" = 0 ] || { echo "cross: [FAIL] $bad 个产物架构不对（多半是 cmake 缓存残留，重跑加 --clean）" >&2; exit 1; }
+
+# ---------------- helper/ 顶层 C 插件 ----------------
+# helper/*.c（cgrep、perfprobe）是纯 C + libc/pthread，用本机交叉 gcc 一次就出 arm64
+# .so，不必上目标机现编（盒子没装 dev 包也能跑）。落 $BUILD_DIR/helper/<name>-<ts>.so
+# + <name>.json，由 package.sh 收进 DIST/helper —— 那边按 e_machine 判，arm64 的留下。
+# 只扫**顶层** *.c：asrsrc/ttssrc/ocrsrc 是独立 ORT/sherpa 守护，依赖复杂，绝不在这里编。
+build_helper_so() {
+    local src name out ts m n=0
+    mkdir -p "$BUILD_DIR/helper" || return 1
+    ts=$(date +%s)
+    for src in "$ROOT"/helper/*.c; do
+        [ -f "$src" ] || continue
+        name="$(basename "$src" .c)"
+        out="$BUILD_DIR/helper/$name-$ts.so"
+        # 每次只留最新一份：时间戳累积会让 package.sh 收进一堆历史副本。
+        rm -f "$BUILD_DIR/helper/$name"-[0-9]*.so
+        "${TOOLCHAIN}-gcc" -shared -fPIC -O2 -o "$out" "$src" -lpthread -lm \
+            || { echo "cross: [FAIL] helper/$name 交叉编译失败" >&2; return 1; }
+        printf '{"so":"%s"}\n' "$(basename "$out")" > "$BUILD_DIR/helper/$name.json"
+        m="$(elf_machine "$out" || true)"
+        if [ "$m" = "$WANT_MACHINE" ]; then
+            printf 'cross:   ok   helper/%-18s e_machine=%s\n' "$(basename "$out")" "$m"
+            n=$((n + 1))
+        else
+            echo "cross: [FAIL] helper/$(basename "$out") e_machine=${m:-?}（要 $WANT_MACHINE）" >&2
+            return 1
+        fi
+    done
+    [ "$n" -gt 0 ] || echo "cross: [WARN] helper/ 下没有顶层 *.c，跳过 C 插件" >&2
+    return 0
+}
+build_helper_so || exit 1
 
 # ---------------- 可选：交叉编 LuaJIT ----------------
 # 随包要自带解释器就得编；编出来放 build-arm64/luajit，由 package.sh --luajit 收进去。

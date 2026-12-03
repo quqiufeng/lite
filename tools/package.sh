@@ -103,6 +103,13 @@ prune_stale_helper_so() {
         echo "package: helper/ 剪掉 $dropped 个清单未点名的旧 .so（保留 $kept 个）"
     fi
 }
+# 交叉编好的 helper C 插件（cross.sh 落地 $BUILD_DIR/helper/）：先收进 DIST/helper，
+# 再走下面的 prune_stale 与 prune_foreign —— 两个 prune 都按「清单点名 / e_machine」
+# 判，arm64 的那份会留下、宿主的才剪。顺序必须在这两个 prune 之前，否则包里只剩 .c。
+if [ "$CROSS_PKG" = 1 ] && [ -d "$BUILD_DIR/helper" ]; then
+    cp -f "$BUILD_DIR"/helper/* "$DIST/helper/" 2>/dev/null || true
+    echo "package: 收进 $BUILD_DIR/helper 的交叉 C 插件"
+fi
 prune_stale_helper_so "$DIST/helper"
 
 # 交叉打包：helper/*.so 是 native 在**宿主**上编的，e_machine 与目标不符。
@@ -110,6 +117,17 @@ prune_stale_helper_so "$DIST/helper"
 # 必须留着（真跨平台），所以只剪 .so 和它的 .json 清单，别的不动。
 prune_foreign_helper_so() {
     local dir="$1" f base m n=0
+    # 目录里还有没有**目标架构**的同名 .so？还有就别删清单 —— 上面刚把 cross.sh
+    # 出的 arm64 副本收进来，而这里遍历到的是同一个 <name> 的 x86 旧副本，无脑删
+    # json 会把活的那份的清单也带走（包能解开、插件却报 helper not found）。
+    has_good_so() {
+        local g
+        for g in "$dir/$1"-[0-9]*.so; do
+            [ -e "$g" ] || continue
+            [ "$(_elf_machine "$g" || true)" = "$WANT_MACHINE" ] && return 0
+        done
+        return 1
+    }
     [ -d "$dir" ] || return 0
     # 必须连 *.so.<ver> 一起扫：libonnxruntime.so.1（25MB，宿主 x86）不长成 *.so，
     # 只扫 *.so 会让它活下来，包体瞬间胖 25MB 且目标机加载必炸。
@@ -123,7 +141,11 @@ prune_foreign_helper_so() {
         # 清单点名这份 .so 的插件一并退化成「只有 lua 逻辑」，别留悬空引用。
         # 只有插件那份 <name>-<ts>.so 配 json；lib*.so.<ver> 这种没有。
         case "$base" in
-            *.so) rm -f "$dir/$(basename "${base%.so}" | sed 's/-[0-9].*$//').json" ;;
+            *.so)
+                local stem_name
+                stem_name="$(basename "${base%.so}" | sed 's/-[0-9].*$//')"
+                has_good_so "$stem_name" || rm -f "$dir/$stem_name.json"
+                ;;
         esac
     done
     [ "$n" -gt 0 ] && echo "package: ${dir#$DIST/}/ 剪掉 $n 个非目标架构 .so（e_machine≠$WANT_MACHINE）"

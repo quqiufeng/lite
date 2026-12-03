@@ -298,7 +298,9 @@ sudo cp helper/units/*.service /etc/systemd/system/ && sudo systemctl enable --n
   真正生效的是 rpath——所以 `<app>/bin` + `<app>/lib/sherpa` 摆对就能跑，与谁 exec 它无关。
 
 **打包（交叉编 + 装进包）**：`tools/package.sh` 会调 `helper/build.sh` 把六个产物交叉编到
-`dist/lite-linux-arm64/bin/`（不是从别处拷现成二进制），运行库进 `lib/sherpa/`：
+`dist/lite-linux-arm64/bin/`（不是从别处拷现成二进制），运行库进 `lib/sherpa/`；
+顶层 C 插件（`helper/*.c`，如 `cgrep`/`perfprobe`）由 `tools/cross.sh` 用同一套工具链交叉编进
+`helper/<name>-<ts>.so` + 清单，目标机 `ffi.load` 即可用，**不用再上板子 `cc`**：
 
 ```bash
 LITE_SYSROOT=~/arm64-sysroot ./build_arm64.sh --package --deploy root@<盒子>   # 常规
@@ -331,9 +333,10 @@ ORT **默认不随包**（体积）；不带时目标机须自备（`/usr/lib` �
 （`-I/usr/local/include/luajit-2.1 -lluajit-5.1`）。install.sh 会先按 ELF `e_machine` 比对本机架构，
 不符（拿 x86 包在 arm 上装）或 `/usr/local/bin` 不可写就跳过并说明，不会 exec 出 `exec format error`。
 
-`--lua-only` 只搬 `.lua`（`lua/` + `helper/`，排除 `app_*_map.lua`），**不搬 `.so`/`.json`**：目标机上
-`helper/*.so` 是那块板子自己编的 arm64 二进制，本机同名文件是 x86 的，整目录同步会覆盖成「加载成功、
-一调用就 `attempt to call field 'call' (a nil value)`」。搬完逐个 md5 对账，`/health` 空闲才重启 serve
+`--lua-only` 只搬 `.lua`（`lua/` + `helper/`，排除 `app_*_map.lua`），**不搬 `.so`/`.json`**：源码树里
+`helper/*.so` 是本机 `native` 在**宿主**上编的 x86 二进制，目标机那份是 arm64 的，整目录同步会覆盖成
+「加载成功、一调用就 `attempt to call field 'call' (a nil value)`」（加载期不查架构，调用期才炸）。搬完
+逐个 md5 对账，`/health` 空闲才重启 serve
 （清单启动时扫一次并 memo，不重启新插件进不了模型）。
 
 `build_arm64.sh`（软链到 `tools/build_arm64.sh`）是门面，重活仍在 `tools/cross.sh` + `tools/package.sh`，

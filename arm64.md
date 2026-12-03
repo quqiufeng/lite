@@ -46,9 +46,11 @@ ICMP 被上游封：`ping` 不通 ≠ 离线，判活一律用 `ssh` / `curl /he
 
 三条硬约束，缺一条就踩坑：
 
-- **只搬 `.lua`，绝不搬 `.so`/`.json`**。目标机 `helper/*.so` 是那块板子 `gcc -shared -fPIC` 现编的
-  arm64 二进制，本机同名文件是 x86 的；整目录同步会得到「`ffi.load` 成功、一调用就
+- **只搬 `.lua`，绝不搬 `.so`/`.json`**。源码树里 `helper/*.so` 是本机 `native` 在宿主上编的 x86
+  二进制，目标机那份是 arm64 的；整目录同步会得到「`ffi.load` 成功、一调用就
   `attempt to call field 'call' (a nil value)`」——加载期不查架构，调用期才炸。
+  （顶层 C 插件 `cgrep`/`perfprobe` 由 `tools/cross.sh` 本机交叉编好随包分发，目标机不必再 `gcc`；
+  这类「纯 libc 插件」能交叉编，`asrsrc`/`ttssrc`/`ocrsrc` 那些链 ORT/sherpa 的守护不行。）
 - **`helper/lib/app_*_map.lua` 排除**。那是 `uimap` 在哪台机器上真点出来的坐标，属于那台机器。
 - **重启 serve 才算生效**。工具 schema 启动时扫一次并 memo，`ls` 看到了不代表模型看得见。默认
   `/health` 报 `busy:true` 就**不**重启（免得打断派活中的那一轮），只打印手工命令。
