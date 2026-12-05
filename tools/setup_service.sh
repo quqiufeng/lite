@@ -78,7 +78,8 @@ EOF
 # 手动 setsid 起的那份会占着端口，systemd 起不来只能是 "address already in use"。
 free_port() {
     local pid
-    pid="$(ss -lptnH "sport = :$PORT" 2>/dev/null | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)"
+    # grep -m1 而不是 `| head -1`：pipefail 下 head 提前退出会让 grep 吃 SIGPIPE(141)。
+    pid="$(ss -lptnH "sport = :$PORT" 2>/dev/null | grep -m1 -o 'pid=[0-9]*' | cut -d= -f2)"
     [ -n "$pid" ] || return 0
     # 已经是自己的 unit 起的就别动（restart 由 systemctl 负责）。
     if systemctl is-active --quiet "$UNIT_NAME" 2>/dev/null; then return 0; fi
@@ -146,7 +147,7 @@ start|stop|restart|status)
     need_root "$cmd"
     systemctl "$cmd" "$UNIT_NAME"
     [ "$cmd" = status ] && exit 0
-    systemctl --no-pager -l status "$UNIT_NAME" | head -8
+    systemctl --no-pager -l status "$UNIT_NAME" | awk 'NR<=8'
     ;;
 
 logs)

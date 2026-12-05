@@ -222,7 +222,7 @@ cmd_status() {
         echo "port  在听"
         "$bin" serve --probe "127.0.0.1:$PORT" 2>&1 | sed 's/^/probe /'
         echo "probe exit=$?（0=wake 3=busy 4=unreachable 5=unstable）"
-        curl -s --max-time 3 "http://127.0.0.1:$PORT/health" 2>/dev/null | head -c 300 | sed 's/^/health /'; echo
+        curl -s --max-time 3 "http://127.0.0.1:$PORT/health" 2>/dev/null | cut -c1-300 | sed 's/^/health /'; echo
     else
         echo "port  没人听"
     fi

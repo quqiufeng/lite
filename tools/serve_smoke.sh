@@ -60,7 +60,7 @@ SRV_PID=$!
 
 PORT=""
 for _ in $(seq 1 60); do
-    PORT="$(sed -n 's/^PORT=//p' "$TMP/serve.out" 2>/dev/null | head -1)"
+    PORT="$(sed -n 's/^PORT=//p' "$TMP/serve.out" 2>/dev/null | awk 'NR==1')"
     [ -n "$PORT" ] && break
     sleep 0.1
 done

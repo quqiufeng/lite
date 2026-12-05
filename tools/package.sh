@@ -544,7 +544,11 @@ DIST_MAX_FILE_MB="${LITE_DIST_MAX_FILE_MB:-16}"
 # tar 不跑，dist 里的 tar.gz 停在上一次的旧产物，「看起来打包成功」装出去的是旧代码。
 _ort_exempt=()
 [ "${LITE_DIST_WITH_ORT:-0}" = "1" ] && _ort_exempt=( ! -path "$DIST/lib/sherpa/libonnxruntime.so*" )
-big="$(find "$DIST" -type f -size +"${DIST_MAX_FILE_MB}"M "${_ort_exempt[@]}" -printf '%s %p\n' 2>/dev/null | sort -rn | head -5)"
+# `| head -5` 在这里是颗雷：超限文件多于 5 个时，head 读够就退出，sort 继续写
+# 拿到 SIGPIPE → 141 → pipefail + set -e 当场杀脚本，后面 tar 不跑，dist 里的
+# tar.gz 停在上一次 —— 正是上面那段注释描述的「看起来打包成功、装出去是旧代码」。
+# awk 读完整个输入才退，没有 SIGPIPE。
+big="$(find "$DIST" -type f -size +"${DIST_MAX_FILE_MB}"M "${_ort_exempt[@]}" -printf '%s %p\n' 2>/dev/null | sort -rn | awk 'NR<=5')"
 if [ -n "$big" ]; then
     echo "package: 以下文件超过 ${DIST_MAX_FILE_MB}MB，疑似误打包系统库：" >&2
     echo "$big" | while read -r sz f; do

@@ -100,7 +100,8 @@ EOF
 # 手动 setsid 起的那份会占着端口，systemd 起来只会报 address already in use。
 free_port() {
     local pid
-    pid="$(ss -lptnH "sport = :$PORT" 2>/dev/null | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)"
+    # grep -m1 而不是 `| head -1`：pipefail 下 head 提前退出会让 grep 吃 SIGPIPE(141)。
+    pid="$(ss -lptnH "sport = :$PORT" 2>/dev/null | grep -m1 -o 'pid=[0-9]*' | cut -d= -f2)"
     [ -n "$pid" ] || return 0
     if systemctl is-active --quiet "$UNIT_NAME" 2>/dev/null; then return 0; fi
     echo "lite-serve: 停掉占着 :$PORT 的手动进程 pid=$pid" >&2
@@ -178,8 +179,9 @@ uninstall)
 start|stop|restart|status)
     need_root "$cmd"
     systemctl "$cmd" "$UNIT_NAME"
-    [ "$cmd" = status ] || { systemctl --no-pager -l status "$UNIT_NAME" | head -10; exit 0; }
-    systemctl --no-pager -l status "$UNIT_NAME" | head -12
+    # awk 读完输入才退，`| head -N` 会让 systemctl 吃 SIGPIPE(141)。
+    [ "$cmd" = status ] || { systemctl --no-pager -l status "$UNIT_NAME" | awk 'NR<=10'; exit 0; }
+    systemctl --no-pager -l status "$UNIT_NAME" | awk 'NR<=12'
     ;;
 
 logs)

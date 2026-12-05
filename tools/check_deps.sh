@@ -11,7 +11,7 @@ if [ -x "$ROOT/third_party/luajit/src/luajit" ]; then
     echo "[OK]   luajit   bundled"
 else
     if command -v luajit >/dev/null 2>&1; then
-        echo "[OK]   luajit   $(luajit -v 2>&1 | head -1)"
+        echo "[OK]   luajit   $(luajit -v 2>&1 | awk 'NR==1')"
     else
         echo "[FAIL] luajit   missing"
         fail=1
@@ -63,7 +63,7 @@ done
 SV_BIN="${SENSEVOICE_BIN:-/opt/SenseVoice.cpp/bin/sense-voice-main}"
 SV_MODEL="${SENSEVOICE_MODEL:-/data/models/sense-voice-small-q4_k.gguf}"
 if command -v ffmpeg >/dev/null 2>&1; then
-    echo "[OK]   ffmpeg   $(ffmpeg -version 2>/dev/null | head -1 | cut -d' ' -f1-3) (voice, optional)"
+    echo "[OK]   ffmpeg   $(ffmpeg -version 2>/dev/null | awk 'NR==1' | cut -d' ' -f1-3) (voice, optional)"
 else
     echo "[WARN] ffmpeg   missing (optional, 语音模式不可用：sudo apt install ffmpeg)"
 fi
@@ -257,7 +257,7 @@ else
     echo "[WARN] jansson missing (codesearch import/query 链接失败)"
 fi
 if command -v ctags >/dev/null 2>&1; then
-    echo "[OK]   ctags    $(ctags --version 2>/dev/null | head -1)"
+    echo "[OK]   ctags    $(ctags --version 2>/dev/null | awk 'NR==1')"
 else
     echo "[WARN] ctags missing (codesearch index 不可用)"
 fi

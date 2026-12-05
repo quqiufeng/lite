@@ -214,7 +214,7 @@ if [ "$LUA_ONLY" = 1 ]; then
         echo "build_arm64: md5 $nfiles/$nfiles 一致"
     else
         echo "build_arm64: [FAIL] md5 对不上，差异（< 本机 / > 远端）：" >&2
-        diff <(printf '%s\n' "$lmd5") <(printf '%s\n' "$rmd5") | head -20 >&2
+        diff <(printf '%s\n' "$lmd5") <(printf '%s\n' "$rmd5") | awk 'NR<=20' >&2
         exit 1
     fi
 
