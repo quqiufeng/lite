@@ -328,7 +328,11 @@ LITE_SYSROOT=~/arm64-sysroot ./build_arm64.sh --package --deploy root@<盒子>  
 ./build_arm64.sh --lua-only --deploy root@<盒子>         # 只改了 Lua：跳编译，2s 送 *.lua 再按需重启 serve
 ```
 
-**交叉包不带 LuaJIT 解释器**：目标机自己装（`apt install luajit`，或源码 `make` 约 50 秒）。
+**交叉包不带 LuaJIT 解释器**：`--deploy` 会自己补。它先看目标机 `command -v luajit`，有就只报版本，
+没有就 `git archive` 从 `third_party/luajit` 取已签入的源码（261 文件 / 1.19MB）scp 过去，在目标机上
+`make -j` + `make install PREFIX=/usr/local`（H618 上约 2-3 分钟，含 `share/luajit-2.1/jit/*.lua`，
+`require("jit.v")` 要用），装完验 `command -v luajit` + `luajit -v`。目标机缺 `make`/`cc` 或不 root 且
+不能 `sudo -n` 时直接报错退出并给命令，不静默跳过。
 不是架构问题——`e_machine` 校验挡得住 x86 混进 arm64 包——是 **glibc 符号版本**：交叉编出的二进制
 链的是 build 机的 glibc（`GLIBC_2.34` 这类），目标机 glibc 更老时连 exec 都进不去
 （`version 'GLIBC_2.34' not found`），`lite --version` 直接起不来。`tools/lite-lua` 在

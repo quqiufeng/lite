@@ -85,6 +85,91 @@ case "$ARCH" in
 esac
 BUILD_DIR="$ROOT/build-$ARCH"
 
+# ---------------- 目标机解释器：没有就送源码过去现场编 ----------------
+# 交叉包**不带** LuaJIT 解释器（交叉编链的是 build 机的 glibc 符号版本，目标机 glibc
+# 更老时 exec 都进不去，见 tools/cross.sh 末尾），于是「装完能跑」还差目标机这一步。
+# 人工口诀 apt install luajit 在盒子上经常走不通（源旧/离线/没 key），而源码 make 也就
+# 50 秒、1.1MB 源码，比留一个人肉待办便宜，所以 --deploy 顺带把它补上。
+# 幂等：PATH 上已经有了就只报版本，不碰 /usr/local。
+# 落点是 make install 的默认 PREFIX=/usr/local：bin/luajit(+luajit-2.1.<relver>)、
+# share/luajit-2.1/jit/*.lua（require("jit.v") 要用，必须与二进制同批）、include/。
+ensure_target_luajit() {
+    local host="$1"
+    local SSH=(ssh) SCP=(scp)
+    if ssh -o BatchMode=yes -o ConnectTimeout=8 "$host" true 2>/dev/null; then
+        SSH=(ssh -o BatchMode=yes)   # 免密可用就别弹密码提示，管道里弹必卡死
+        SCP=(scp -o BatchMode=yes)
+    fi
+
+    if "${SSH[@]}" "$host" 'command -v luajit >/dev/null 2>&1'; then
+        echo -n "build_arm64: 目标机已有 luajit → "
+        "${SSH[@]}" "$host" 'luajit -v 2>&1 | head -1'
+        return 0
+    fi
+
+    echo "build_arm64: 目标机没有 luajit → 送源码现场编（约 50s，装到 /usr/local/bin）"
+
+    # 编之前先问清楚「能不能编」，否则会在远端吐一屏 cc: not found。
+    local miss
+    miss="$("${SSH[@]}" "$host" 'm=""
+        command -v make >/dev/null 2>&1 || m="$m make"
+        command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1 || m="$m cc/gcc"
+        command -v tar >/dev/null 2>&1 || m="$m tar"
+        printf "%s" "$m"')"
+    if [ -n "$miss" ]; then
+        echo "build_arm64: [FAIL] 目标机缺构建工具：$miss" >&2
+        echo "        装了再重跑：ssh $host 'apt install -y build-essential'（或 apt install -y luajit）" >&2
+        exit 1
+    fi
+
+    # 非 root 时 /usr/local 要 sudo；-n 不交互，避免密码提示卡在管道里。
+    local pre=""
+    if [ "$("${SSH[@]}" "$host" 'id -u')" != 0 ]; then
+        if "${SSH[@]}" "$host" 'sudo -n true' 2>/dev/null; then
+            pre="sudo -n"
+        else
+            echo "build_arm64: [FAIL] 目标机 $host 不是 root 也不能 sudo -n，装不进 /usr/local/bin" >&2
+            echo "        换 root 账号，或先在目标机装好 luajit 再重跑" >&2
+            exit 1
+        fi
+    fi
+
+    # 源码包用 git archive 取「已签入的文件」，不手写 --exclude：
+    #   1) 手写排除必然漏——src/host/ 里 buildvm_libbc.h 是**签入的源码**不是生成物，
+    #      按目录剪掉会 make 报 `No rule to make target 'host/buildvm_libbc.h'`；
+    #   2) 宿主编出来的 .o/.a/host/buildvm 一旦混进去，时间戳比 .c 新，make 认为已编
+    #      过，链接出来的东西架构不对，报错还一点都不指向这里。
+    # tracked 261 个文件 / 1.19MB，两端都验过（盒子 H618 上编出 e_machine=183、jit.v 可用）。
+    local tgz
+    tgz="$(mktemp "${TMPDIR:-/tmp}/lite-luajit-src-XXXXXX").tar.gz"
+    if ! git -C "$ROOT" archive --format=tar.gz --prefix=luajit/ -o "$tgz" HEAD:third_party/luajit; then
+        echo "build_arm64: [FAIL] git archive 取不到 third_party/luajit（$ROOT 不是 git 检出？）" >&2
+        rm -f "$tgz"
+        exit 1
+    fi
+    local rdir="/tmp/lite-luajit-src"
+    "${SCP[@]}" -q "$tgz" "$host:$rdir.tar.gz"
+    rm -f "$tgz"
+
+    "${SSH[@]}" "$host" "set -e
+        rm -rf $rdir && mkdir -p $rdir
+        tar xzf $rdir.tar.gz -C $rdir
+        cd $rdir/luajit
+        make -j\$(nproc) >/dev/null
+        $pre make install PREFIX=/usr/local >/dev/null
+        cd / && rm -rf $rdir $rdir.tar.gz"
+
+    # 验：PATH 上真能取到，且版本信息对得上（解释器自己报的是 LuaJIT 2.1）。
+    local got
+    got="$("${SSH[@]}" "$host" 'command -v luajit 2>/dev/null || true')"
+    if [ -z "$got" ]; then
+        echo "build_arm64: [FAIL] 编完了但 PATH 上没有 luajit（/usr/local/bin 不在远端 PATH？）" >&2
+        exit 1
+    fi
+    echo -n "build_arm64: luajit 就位 $got → "
+    "${SSH[@]}" "$host" 'luajit -v 2>&1 | head -1'
+}
+
 # ---------------- --lua-only：只搬 *.lua ----------------
 # 纯 Lua 改动不必重走工具链/sysroot/打包，所以这条分支必须放在下面那堆前置检查
 # **之前**就返回：否则「只想送两个插件」还得先备齐 2GB sysroot。
@@ -132,6 +217,9 @@ if [ "$LUA_ONLY" = 1 ]; then
         diff <(printf '%s\n' "$lmd5") <(printf '%s\n' "$rmd5") | head -20 >&2
         exit 1
     fi
+
+    # 顺带补解释器：纯 Lua 部署最轻，但如果目标机连 luajit 都没有，送再多 .lua 也起不来。
+    ensure_target_luajit "$DEPLOY_HOST"
 
     # serve 的工具清单是启动时扫一次并 memo 的：不重启，新插件进了盘也进不了模型。
     # 只在真闲着时重启 —— 派活途中重启会把那一轮打断。
@@ -237,16 +325,17 @@ if [ "$DO_PACKAGE" = 1 ] || [ -n "$DEPLOY_HOST" ]; then
 fi
 
 if [ -n "$DEPLOY_HOST" ]; then
-    # 解释器不随包、也不装全局：目标机自带（apt 或源码编，约 50 秒）。
-    # `lite` 入口靠 tools/lite-lua 退到 PATH 上的 luajit 兜底。
     echo "build_arm64: 部署到 $DEPLOY_HOST（覆盖安装，会重启才生效）"
     scp -q "$PKG" "$DEPLOY_HOST:/root/" 
+    # 解释器先补：包里没有（glibc 符号版本，见 tools/cross.sh 末尾），目标机没有就送
+    # 源码现场编。放在 install 之前是因为 install 尾巴那句 `lite --version` 就要靠它——
+    # 缺 luajit 时 lite-lua 直接 exec 失败，set -e 会把这行的报错当成部署失败。
+    ensure_target_luajit "$DEPLOY_HOST"
     ssh "$DEPLOY_HOST" "set -e; cd /root
         rm -rf lite-linux-$DIST_ARCH
         tar xzf lite-linux-$DIST_ARCH.tar.gz
         ./lite-linux-$DIST_ARCH/tools/install.sh | grep -E 'installed:|units:'
-        ~/.local/bin/lite --version
-        command -v luajit >/dev/null && luajit -v | head -1 || echo 'luajit: 目标机没装（lite-lua 会退到 PATH）'"
+        ~/.local/bin/lite --version"
 fi
 
 echo "build_arm64: 完成。"
