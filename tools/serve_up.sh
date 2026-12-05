@@ -3,7 +3,7 @@
 #
 #   ./tools/serve_up.sh start     起一个后台 supervise 循环（`/reboot` 与崩溃都能自愈）
 #   ./tools/serve_up.sh stop      停（写 .stop 标记再按 pid 收，不碰别的 lite 进程）
-#   ./tools/serve_up.sh restart
+#   ./tools/serve_up.sh restart   停→起，并校验「监听者 pid 换了 + /health ok」，不成功退非 0
 #   ./tools/serve_up.sh status    pid + 探活结论 + 端口 + 最近日志
 #   ./tools/serve_up.sh logs [N]  跟踪日志
 #
@@ -54,6 +54,39 @@ port_busy() {
     return 1
 }
 
+# 端口上那个人是谁：ss → lsof → fuser，拿不到就返回空（不猜、更不杀）。
+# 用 grep -m1 / awk NR==1 而不是 `| head -1`：set -o pipefail 下 head 提前退出会让左边
+# 收 SIGPIPE，值静默变空（cross.sh 里踩过，exit 141 什么都不说）。
+port_owner_pid() {
+    local pid
+    pid="$(ss -ltnpH "sport = :$PORT" 2>/dev/null | grep -m1 -o 'pid=[0-9]*' | cut -d= -f2)"
+    [ -n "${pid:-}" ] && { echo "$pid"; return 0; }
+    pid="$(lsof -t -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | awk 'NR==1{print; exit}')"
+    [ -n "${pid:-}" ] && { echo "$pid"; return 0; }
+    pid="$(fuser -n tcp "$PORT" 2>/dev/null | tr -s ' ' '\n' | grep -m1 -E '^[0-9]+$')"
+    [ -n "${pid:-}" ] && echo "$pid"
+    return 0
+}
+
+# 端口上有 serve，但**不是本脚本管的那一只**（手起的 / 别的 workdir / systemd unit 拉的）。
+# 以前这里只有一句「端口已被占用」，restart 照旧往下走，部署脚本照样打「已重启刷新
+# schema」——于是部署看着成功、跑的却是旧进程（2026-12 在 H618 上真踩过：serve 持有的是
+# 一个 `.disabled` 改名前留下的已删除 inode，版本串一模一样，光看 /health 发现不了）。
+# 现在：说清是谁、怎么按 pid 收，并且绝不替用户杀别人的进程。
+foreign_owner_hint() {
+    local pid cmd
+    pid="$(port_owner_pid)"
+    echo "端口 $PORT 被占，但不是本脚本（pidfile ${PIDF}）管的那只${pid:+：pid $pid}" >&2
+    if [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ]; then
+        cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | cut -c1-120)"
+        echo "  它跑的是: ${cmd:-?}" >&2
+        echo "  按 pid 收它（不动别的实例）: kill $pid   然后: $0 restart" >&2
+    else
+        echo "  查: ss -ltnp 'sport = :$PORT'" >&2
+    fi
+    echo "  或者换个端口: LITE_SERVE_PORT=8788 $0 restart" >&2
+}
+
 acquire_loop_lock() {
     # 同一 workdir 只允许一个看护循环。原先没有这道门：systemd 的 ExecStart 会起一个
     # `--loop`，而 `serve_up.sh restart`（build_arm64.sh --deploy 走的就是它）又 setsid
@@ -100,7 +133,7 @@ cmd_start() {
     if alive; then echo "已在跑: pid $(cat "$PIDF")  $HOST:$PORT  (log $LOG)"; return 0; fi
     rm -f "$STOPF"
     if port_busy; then
-        echo "端口 $PORT 已被占用，先停掉占用者或换 LITE_SERVE_PORT" >&2
+        foreign_owner_hint
         return 1
     fi
     : > "$LOG"
@@ -121,6 +154,12 @@ cmd_start() {
 
 cmd_stop() {
     if ! alive; then
+        # 「没在跑」不等于「没人占端口」：手起的服务、别的 workdir 的、systemd 拉的那只
+        # 都不在 pidfile 里。这里如实报出来并退非 0，别让 restart 以为已经干净了。
+        if port_busy; then
+            foreign_owner_hint
+            return 1
+        fi
         echo "没在跑（pidfile ${PIDF}）"
         rm -f "$PIDF"
         return 0
@@ -138,6 +177,40 @@ cmd_stop() {
     fi
     rm -f "$PIDF" "$STOPF"
     echo "已停"
+}
+
+cmd_restart() {
+    local old_pid old_listener
+    old_pid="$(cat "$PIDF" 2>/dev/null || true)"
+    old_listener="$(port_owner_pid)"
+    cmd_stop || return 1
+    # 端口要真放开：还有人 listen 说明旧进程没收到 TERM，硬起只会绑不上。
+    local i=0
+    while [ "$i" -lt 20 ] && port_busy; do sleep 0.5; i=$((i + 1)); done
+    if port_busy; then
+        echo "stop 之后端口 $PORT 还在听 —— 旧进程没退干净" >&2
+        foreign_owner_hint
+        return 1
+    fi
+    cmd_start || return 1
+    # 起来了 ≠ 换成了新的：旧进程若没被 stop 命中（pidfile 缺失时就是这样），它还活着，
+    # /health 照旧 "live":true，schema 还是旧的 —— 正是这个假成功让部署看着没问题。
+    # 所以校验两件事：监听者换了 + /health 回 live。
+    local new_pid new_listener health
+    new_pid="$(cat "$PIDF" 2>/dev/null || true)"
+    new_listener="$(port_owner_pid)"
+    if [ -n "$old_listener" ] && [ "$old_listener" = "$new_listener" ]; then
+        echo "重启没换成新进程：监听者还是 pid $old_listener" >&2
+        return 1
+    fi
+    health="$(curl -sS -m 5 "http://127.0.0.1:$PORT/health" 2>/dev/null || true)"
+    case "$health" in
+        *'"live":true'*) ;;
+        *)  echo "重启后 /health 不对劲: ${health:-（无应答）}" >&2
+            echo "  看日志: $LOG" >&2
+            return 1 ;;
+    esac
+    echo "重启完成: 看护 pid ${old_pid:-—} → ${new_pid:-—}，监听者 ${old_listener:-—} → ${new_listener:-—}，/health ok"
 }
 
 cmd_status() {
@@ -160,7 +233,7 @@ case "${1:-status}" in
     --loop) supervise_loop ;;
     start)   cmd_start ;;
     stop)    cmd_stop ;;
-    restart) cmd_stop; sleep 1; cmd_start ;;
+    restart) cmd_restart ;;
     status)  cmd_status ;;
     logs)    tail -n "${2:-40}" -f "$LOG" ;;
     -h|--help|help) usage ;;
