@@ -32,9 +32,10 @@ usage() {
   --fetch-sysroot HOST   先从目标机 rsync 一份 sysroot（约 2GB，断链软链会重指）
   --jobs N               并行度（默认 nproc）
   --clean                先删产物目录（cmake 缓存残留是「绿着错架构」的头号原因）
-  --luajit               顺带交叉编 LuaJIT 到 build-arm64/luajit（慢，包要自带解释器才需要）
-                         配合 --deploy 时还会把它装成目标机 /usr/local/bin/luajit（全局解释器）
   --package              编完顺带打包成 dist/lite-linux-<arch>.tar.gz
+                         sysroot 里有 onnxruntime 就自动随包（自足，约 +34MB），
+                         不想带就加 --no-ort
+  --no-ort               打包时不带 libonnxruntime（目标机须自备，包小一半）
   --deploy HOST          打包后 scp + 远端 tools/install.sh 覆盖安装（会动目标机）
   --lua-only             跳过编译与打包，只把本机 lua/ 和 helper/ 里的 *.lua 送到
                          --deploy 指定的机器（纯 Lua 改动这么走，省一次全量交叉编）
@@ -55,9 +56,9 @@ ARCH="arm64"
 SYSROOT="${LITE_SYSROOT:-$HOME/arm64-sysroot}"
 JOBS="$(nproc)"
 CLEAN=0
-WITH_LUAJIT=0
 DO_PACKAGE=0
 LUA_ONLY=0
+NO_ORT=0
 FETCH_HOST=""
 DEPLOY_HOST=""
 
@@ -68,8 +69,8 @@ while [ $# -gt 0 ]; do
         --fetch-sysroot) FETCH_HOST="${2:-}"; shift 2 ;;
         --jobs)         JOBS="${2:-}"; shift 2 ;;
         --clean)        CLEAN=1; shift ;;
-        --luajit)       WITH_LUAJIT=1; shift ;;
         --package)      DO_PACKAGE=1; shift ;;
+        --no-ort)       NO_ORT=1; shift ;;
         --deploy)       DEPLOY_HOST="${2:-}"; shift 2 ;;
         --lua-only)     LUA_ONLY=1; shift ;;
         -h|--help)      usage; exit 0 ;;
@@ -202,7 +203,6 @@ SYSROOT="$(cd "$SYSROOT" && pwd)"
 # ---------------- 编（重活在 cross.sh） ----------------
 cross_args=(--arch "$ARCH" --build-dir "$BUILD_DIR" --sysroot "$SYSROOT" --jobs "$JOBS")
 [ "$CLEAN" = 1 ] && cross_args+=(--clean)
-[ "$WITH_LUAJIT" = 1 ] && cross_args+=(--luajit)
 "$ROOT/tools/cross.sh" "${cross_args[@]}"
 
 # ---------------- 出口：清点产物 ----------------
@@ -217,41 +217,36 @@ for so in "$BUILD_DIR"/liblite_*.so "$BUILD_DIR"/*/liblite_*.so; do
 done
 [ "$n_so" -gt 0 ] || { echo "build_arm64: [FAIL] 没有产物" >&2; exit 1; }
 echo "build_arm64: $n_so 个 .so → $BUILD_DIR"
-if [ "$WITH_LUAJIT" = 1 ] && [ -x "$BUILD_DIR/luajit/src/luajit" ]; then
-    echo "build_arm64: luajit → $BUILD_DIR/luajit/src/luajit"
-fi
 
 # ---------------- 可选尾巴：打包 / 部署 ----------------
 PKG="$ROOT/dist/lite-linux-$DIST_ARCH.tar.gz"
 if [ "$DO_PACKAGE" = 1 ] || [ -n "$DEPLOY_HOST" ]; then
-    echo "build_arm64: 打包（BUILD_DIR=$BUILD_DIR DIST_ARCH=$DIST_ARCH）"
-    # LITE_LUAJIT_DIR 只在 --luajit 时指向交叉编的那棵树（里面 src/luajit 才是 arm64）；
-    # 不给就沿用仓库默认，package.sh 会自己发现宿主 x86 二进制并剔掉。
-    if [ "$WITH_LUAJIT" = 1 ]; then
-        LITE_BUILD_DIR="$BUILD_DIR" LITE_DIST_ARCH="$DIST_ARCH" \
-        LITE_SYSROOT="$SYSROOT" LITE_LUAJIT_DIR="$BUILD_DIR/luajit" \
-            "$ROOT/tools/package.sh"
-    else
-        LITE_BUILD_DIR="$BUILD_DIR" LITE_DIST_ARCH="$DIST_ARCH" \
-        LITE_SYSROOT="$SYSROOT" "$ROOT/tools/package.sh"
+    # ORT 随包与否是「自足 vs 瘦包」的选择，不是安全默认值：
+    # asrd/ttsd/ocrd 三个守护全都 NEEDED libonnxruntime.so，安装又是 rm -rf 重铺
+    # <app>（手工摆在 <app>/lib 的那份会被删干净，2026-11-29 实测装完全起不来）。
+    # 所以只要 sysroot 里有，默认就带上；要瘦包显式 --no-ort。
+    DIST_ORT=0
+    if [ "$NO_ORT" = 0 ] && ls "$SYSROOT"/opt/voice/lib/libonnxruntime.so* >/dev/null 2>&1; then
+        DIST_ORT=1
     fi
+    echo "build_arm64: 打包（BUILD_DIR=$BUILD_DIR DIST_ARCH=$DIST_ARCH ort=$DIST_ORT）"
+    LITE_BUILD_DIR="$BUILD_DIR" LITE_DIST_ARCH="$DIST_ARCH" \
+    LITE_SYSROOT="$SYSROOT" LITE_DIST_WITH_ORT="$DIST_ORT" \
+    "$ROOT/tools/package.sh"
     echo "build_arm64: 包 → $PKG（$(du -h "$PKG" | cut -f1)）"
 fi
 
 if [ -n "$DEPLOY_HOST" ]; then
-    # --luajit 才把解释器装成目标机全局的 /usr/local/bin/luajit（需 root：目标机通常是 root）。
-    # 没 --luajit 时包里那份是宿主 x86（package.sh 会剔掉），install.sh 那边也会按
-    # e_machine 拦住，这里不给开关就不会去碰 /usr/local。
-    _lj_opt=""
-    [ "$WITH_LUAJIT" = 1 ] && _lj_opt="LITE_INSTALL_LUAJIT=global"
+    # 解释器不随包、也不装全局：目标机自带（apt 或源码编，约 50 秒）。
+    # `lite` 入口靠 tools/lite-lua 退到 PATH 上的 luajit 兜底。
     echo "build_arm64: 部署到 $DEPLOY_HOST（覆盖安装，会重启才生效）"
     scp -q "$PKG" "$DEPLOY_HOST:/root/" 
     ssh "$DEPLOY_HOST" "set -e; cd /root
         rm -rf lite-linux-$DIST_ARCH
         tar xzf lite-linux-$DIST_ARCH.tar.gz
-        $_lj_opt ./lite-linux-$DIST_ARCH/tools/install.sh | grep -E 'installed:|luajit:|units:'
+        ./lite-linux-$DIST_ARCH/tools/install.sh | grep -E 'installed:|units:'
         ~/.local/bin/lite --version
-        if [ -n '$_lj_opt' ]; then command -v luajit && luajit -v | head -1; fi"
+        command -v luajit >/dev/null && luajit -v | head -1 || echo 'luajit: 目标机没装（lite-lua 会退到 PATH）'"
 fi
 
 echo "build_arm64: 完成。"

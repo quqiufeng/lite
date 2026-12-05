@@ -303,13 +303,16 @@ sudo cp helper/units/*.service /etc/systemd/system/ && sudo systemctl enable --n
 `helper/<name>-<ts>.so` + 清单，目标机 `ffi.load` 即可用，**不用再上板子 `cc`**：
 
 ```bash
-LITE_SYSROOT=~/arm64-sysroot ./build_arm64.sh --package --deploy root@<盒子>   # 常规
-LITE_DIST_WITH_ORT=1 ./build_arm64.sh --package   # 连 34MB libonnxruntime 一起，装完即自足
+LITE_SYSROOT=~/arm64-sysroot ./build_arm64.sh --package --deploy root@<盒子>   # 常规（自足，含 ORT）
+./build_arm64.sh --package --no-ort               # 瘦包：目标机自备 libonnxruntime
 ```
 
-ORT **默认不随包**（体积）；不带时目标机须自备（`/usr/lib` 或 `<app>/lib`），装完守护可能起不来
-——`cannot open shared object file: libonnxruntime.so` 就是这个。安装是 `rm -rf` 重铺 `<app>`，
-手工摆在里面的库会被清掉，**别指望 cp 一次就永久有效**。
+`build_arm64.sh --package` **默认把 34MB `libonnxruntime` 一起打进去**（sysroot 里有才带）：
+`asrd`/`ttsd`/`ocrd` 三个守护全都 `NEEDED` 它，安装又是 `rm -rf` 重铺 `<app>`——手工摆在
+`<app>/lib` 的那份会被清掉，**别指望 cp 一次就永久有效**；不带就是装完守护起不来
+（`cannot open shared object file: libonnxruntime.so`）。所以要瘦包必须显式 `--no-ort`，
+由目标机自备（`/usr/lib` 或 `<app>/lib`）。直接用 `tools/package.sh` 时开关仍是
+`LITE_DIST_WITH_ORT=1`（`package.sh` 自己的默认值没动，窄接口优先）。
 
 **构建期**：gcc / cmake / pkg-config / OpenMP、`libpng` `libjpeg` `libwebp` 开发包。
 
@@ -321,17 +324,16 @@ ORT **默认不随包**（体积）；不带时目标机须自备（`/usr/lib` �
 # 一键：拉 sysroot → 交叉编 .so（逐个 od 验 e_machine=183）→ 打包 → 灌目标机
 ./build_arm64.sh --fetch-sysroot root@<盒子>            # 只要 .so，不打包
 ./build_arm64.sh --clean --package --deploy root@<盒子> # 编 + 打包 + 覆盖安装
-./build_arm64.sh --arch armv7 --luajit                  # armv7 / 顺带带上交叉编的 LuaJIT
-./build_arm64.sh --luajit --deploy root@<盒子>           # 交叉编的解释器进包，并装成目标机全局 /usr/local/bin/luajit
+./build_arm64.sh --arch armv7                          # armv7
 ./build_arm64.sh --lua-only --deploy root@<盒子>         # 只改了 Lua：跳编译，2s 送 *.lua 再按需重启 serve
 ```
 
-`--luajit` 交叉编出的解释器（`build-arm64/luajit/src/luajit`，e_machine=183）会随包进
-`third_party/luajit/src/`；`--deploy` 时额外以 `LITE_INSTALL_LUAJIT=global` 跑 install.sh，把它装成
-目标机的全局解释器：`/usr/local/bin/luajit`(+`luajit-2.1.<relver>`)、`/usr/local/share/luajit-2.1/jit/`
-（`require("jit.v")` 要用，必须与二进制同批）、`/usr/local/lib/libluajit-5.1.so.2.*` + 头文件
-（`-I/usr/local/include/luajit-2.1 -lluajit-5.1`）。install.sh 会先按 ELF `e_machine` 比对本机架构，
-不符（拿 x86 包在 arm 上装）或 `/usr/local/bin` 不可写就跳过并说明，不会 exec 出 `exec format error`。
+**交叉包不带 LuaJIT 解释器**：目标机自己装（`apt install luajit`，或源码 `make` 约 50 秒）。
+不是架构问题——`e_machine` 校验挡得住 x86 混进 arm64 包——是 **glibc 符号版本**：交叉编出的二进制
+链的是 build 机的 glibc（`GLIBC_2.34` 这类），目标机 glibc 更老时连 exec 都进不去
+（`version 'GLIBC_2.34' not found`），`lite --version` 直接起不来。`tools/lite-lua` 在
+`third_party/luajit/src/luajit` 缺失时会退到 PATH 上的 `luajit`，所以装完能跑就行。
+同架构打包（宿主 == 目标，`dist/lite-linux-x64`）照旧带上本机那份。
 
 `--lua-only` 只搬 `.lua`（`lua/` + `helper/`，排除 `app_*_map.lua`），**不搬 `.so`/`.json`**：源码树里
 `helper/*.so` 是本机 `native` 在**宿主**上编的 x86 二进制，目标机那份是 arm64 的，整目录同步会覆盖成

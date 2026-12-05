@@ -417,37 +417,18 @@ done
 cp "$ROOT/tools/auto_unit.lua" "$DIST/tools/"
 
 mkdir -p "$DIST/third_party/cjson/lua/5.1"
-# 随包 LuaJIT：解释器是**二进制**，只在与目标同架构时才敢带上。
-# 交叉打包时仓库里那份是宿主的 x86 ELF，打进 arm64 包后目标机 tools/lite-lua
-# 会 exec 它 → exec format error，连 `lite --version` 都起不来。
-# 处理：整棵树照拷（src/jit/*.lua 是可移植的，LUA_PATH 要用），只删掉那个二进制，
-# 让 lite-lua 退到目标机的系统 luajit（tools/lite-lua:11 的兜底）。
+# 随包 LuaJIT：**交叉包不带**（目标机自己 apt/源码编一份，约 50 秒）。
+# 理由不是架构——e_machine 校验挡得住 x86 混进 arm64 包——而是 **glibc 符号版本**：
+# 交叉编出来的二进制链的是 build 机的 glibc（GLIBC_2.34 之类），目标机 glibc 更老时
+# 连 exec 都进不去（`version 'GLIBC_2.34' not found`），`lite --version` 直接起不来。
+# 同架构不等于可执行，所以交叉包干脆不带解释器，只带 .so；`tools/lite-lua` 会自动
+# 退到 PATH 上的目标机 luajit。同架构打包（宿主 == 目标）照旧带上，那份在本机验过。
 LUAJIT_SRC="${LITE_LUAJIT_DIR:-$ROOT/third_party/luajit}"
-if [ -d "$LUAJIT_SRC" ]; then
+if [ -d "$LUAJIT_SRC" ] && [ "$CROSS_PKG" = 0 ]; then
     cp -r "$LUAJIT_SRC" "$DIST/third_party/"
-    _lj_bin="$DIST/third_party/$(basename "$LUAJIT_SRC")/src/luajit"
-    _lj_m="$(_elf_machine "$_lj_bin" || true)"
-    if [ -n "${_lj_m:-}" ] && [ "$_lj_m" != "$WANT_MACHINE" ]; then
-        rm -f "$_lj_bin"
-        echo "package: bundled LuaJIT 是 e_machine=$_lj_m、目标是 $WANT_MACHINE → 不进包"
-        echo "         目标机需自带解释器（apt install luajit），或 tools/cross.sh --luajit 交叉编一份"
-    fi
 fi
-# 同上：宿主编过的 luajit 树留满 src/*.o、src/host/、src/*.a。交叉包里这些既跑不了
-# 也编不出（host/ 是宿主编出来的 buildvm 中间件），纯涨体积，只留 src/jit/*.lua 与头。
-# libluajit.so 例外：它是产物不是中间件（`make install` 会把它装成
-# /usr/local/lib/libluajit-5.1.so.2.*），--luajit 装全局解释器时要一起给；架构不符的
-# 那份（宿主编的 x86）照删，判据同上面那个二进制。
 if [ "$CROSS_PKG" = 1 ]; then
-    _ljd="$DIST/third_party/$(basename "$LUAJIT_SRC")"
-    if [ -d "$_ljd/src" ]; then
-        rm -rf "$_ljd/src/host"
-        for _s in "$_ljd"/src/*.so; do
-            [ -f "$_s" ] || continue
-            [ "$(_elf_machine "$_s" || true)" = "$WANT_MACHINE" ] || rm -f "$_s"
-        done
-        find "$_ljd/src" -maxdepth 1 -type f \( -name '*.o' -o -name '*.a' \) -delete
-    fi
+    echo "package: 交叉包不带 LuaJIT 解释器 → 目标机需自带（apt install luajit 或源码 make）"
 fi
 
 # cjson.so 必须与目标架构一致，否则目标机 require "cjson" 直接 C 层报错、

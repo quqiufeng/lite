@@ -222,13 +222,12 @@ LUA="$ROOT/third_party/luajit/src/luajit"      # ① 随包自带的
 [ -z "$LUA" ] && echo "lite: bundled luajit not found" >&2 && exit 1
 ```
 
-**交叉包里 ① 永远不存在**：仓库那份 `third_party/luajit/src/luajit` 是宿主编的 x86 ELF，打进
-arm64 包会让 `lite --version` 直接 exec format error，所以 `package.sh:279-289` 按 `e_machine`
-比对后**主动删掉它**并打印提示：
+**交叉包里 ① 永远不存在**：交叉编出来的解释器链的是 build 机的 glibc 符号版本，目标机 glibc
+更老时连 exec 都进不去（`version 'GLIBC_2.34' not found`），所以 `package.sh` 现在**交叉包直接
+不带 luajit**，只打印一行提示：
 
 ```
-package: bundled LuaJIT 是 e_machine=62、目标是 183 → 不进包
-         目标机需自带解释器（apt install luajit），或 tools/cross.sh --luajit 交叉编一份
+package: 交叉包不带 LuaJIT 解释器 → 目标机需自带（apt install luajit 或源码 make）
 ```
 
 于是**盒子上的 `luajit` 是硬依赖**，缺了就退化成上面那句 `lite: bundled luajit not found`

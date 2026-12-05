@@ -26,7 +26,6 @@ usage() {
   --sysroot DIR          arm64 系统库根（默认 $LITE_SYSROOT 或 ~/arm64-sysroot）
   --jobs N               并行度（默认 nproc）
   --clean                先删产物目录（cmake 缓存里的旧编译器会让产物「绿着错架构」）
-  --luajit               顺带把 bundled LuaJIT 交叉编到 build-arm64/luajit（可选，慢）
   -h, --help
 产物校验：出 .so 后逐个读 ELF e_machine，不是 183 就当场失败（不等目标机 exec format error）。
 顶层 helper/*.c（cgrep/perfprobe 这类纯 libc 插件）也顺带交叉编到 <build-dir>/helper/，
@@ -39,7 +38,6 @@ BUILD_DIR=""
 SYSROOT="${LITE_SYSROOT:-$HOME/arm64-sysroot}"
 JOBS="$(nproc)"
 CLEAN=0
-WITH_LUAJIT=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -48,7 +46,6 @@ while [ $# -gt 0 ]; do
         --sysroot)   SYSROOT="${2:-}"; shift 2 ;;
         --jobs)      JOBS="${2:-}"; shift 2 ;;
         --clean)     CLEAN=1; shift ;;
-        --luajit)    WITH_LUAJIT=1; shift ;;
         -h|--help)   usage; exit 0 ;;
         *) echo "cross: 未知参数 $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -180,36 +177,12 @@ build_helper_so() {
 }
 build_helper_so || exit 1
 
-# ---------------- 可选：交叉编 LuaJIT ----------------
-# 随包要自带解释器就得编；编出来放 build-arm64/luajit，由 package.sh --luajit 收进去。
-# 不编也能用：目标机装系统 luajit，tools/lite-lua 会自动退到 PATH 上的那份。
-if [ "$WITH_LUAJIT" = 1 ]; then
-    LJ_SRC="$ROOT/third_party/luajit"
-    LJ_OUT="$BUILD_DIR/luajit"
-    if [ ! -f "$LJ_SRC/Makefile" ]; then
-        echo "cross: [WARN] 没有 $LJ_SRC，跳过 LuaJIT" >&2
-    else
-        echo "cross: 交叉编 LuaJIT → $LJ_OUT"
-        rm -rf "$LJ_OUT"
-        cp -a "$LJ_SRC" "$LJ_OUT"
-        make -C "$LJ_OUT" clean >/dev/null 2>&1 || true
-        # CROSS 是 LuaJIT Makefile 认的工具前缀；TARGET_SYS 决定 jit 目标，
-        # HOST_CC 编 buildvm 这种要在宿主上跑的工具，两者不能混（混了 buildvm 就跑不动）。
-        # CC 必须是裸名 `gcc`：LuaJIT 的规则是 `$(CROSS)$(CC)`（src/Makefile:207），
-        # 这里再写 "${TOOLCHAIN}-gcc" 就拼成 aarch64-linux-gnu-aarch64-linux-gnu-gcc，
-        # 探测架构的那行 $(TARGET_CC) -E 直接失败 → "Unsupported target architecture"。
-        make -C "$LJ_OUT" -j"$JOBS" \
-             HOST_CC="gcc" CC="gcc" CROSS="${TOOLCHAIN}-" \
-             TARGET_SYS=Linux TARGET_FLAGS="-DLUAJIT_TARGET=LUAJIT_ARCH_${ARCH}"
-        m="$(elf_machine "$LJ_OUT/src/luajit" || true)"
-        if [ "$m" = "$WANT_MACHINE" ]; then
-            echo "cross:   ok   luajit e_machine=$m"
-        else
-            echo "cross: [FAIL] luajit e_machine=${m:-?}（要 $WANT_MACHINE）" >&2
-            exit 1
-        fi
-    fi
-fi
+# 不交叉编 LuaJIT，也不再随包分发解释器（原来这里是 `--luajit` 的可选分支）。
+# e_machine 对得上不等于能跑：交叉编出来的 luajit 链的是**宿主 glibc 的符号版本**
+# （GLIBC_2.34 这类），目标机 glibc 更老时 exec 都不进，报
+# `version 'GLIBC_2.34' not found`，连 `lite --version` 都起不来。
+# 目标机自己 `make` 一份 LuaJIT 约 50 秒，比维护「按目标机发行版配一版预编译」便宜得多，
+# 所以解释器归目标机（apt / 源码编），这里只出 .so。
 
 cat <<EOF
 cross: 完成。下一步打包（产物目录与架构都要显式给，否则包里混 x86）：
