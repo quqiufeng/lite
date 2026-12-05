@@ -247,6 +247,68 @@ do
         "prompt requires summarizing git log")
     os.execute("rm -rf " .. shq(idir))
 
+    -- instructions 查找顺序：cwd → 逐级向上到 / → $LITE_ROOT/AGENTS.md 兜底。
+    -- 只查 cwd 一层是早期实现：在 lua/core 这类子目录里起 lite，或在家目录/serve
+    -- 的 workdir 里起，规则静默全丢（不报错不提示），模型就按没有约定干活。
+    local ffi = require("ffi")
+    ffi.cdef[[int setenv(const char *name, const char *value, int overwrite);
+              int unsetenv(const char *name);]]
+    local real_getenv = os.getenv
+    local function putenv(k, v)
+        if v == nil then ffi.C.unsetenv(k) else ffi.C.setenv(k, v, 1) end
+    end
+    local base = os.tmpname()
+    os.remove(base)
+    os.execute("mkdir -p " .. shq(base .. "/proj/sub/deep") ..
+        " " .. shq(base .. "/bare/deep") .. " " .. shq(base .. "/own"))
+    local function put(path, body)
+        local f = assert(io.open(path, "w"))
+        f:write(body)
+        f:close()
+    end
+    put(base .. "/proj/AGENTS.md", "PROJ-ROOT-MARKER\n")
+    put(base .. "/own/AGENTS.md", "LITE-OWN-MARKER\n")
+
+    local old_file, old_root, old_fb =
+        real_getenv("LITE_INSTRUCTIONS_FILE"), real_getenv("LITE_ROOT"),
+        real_getenv("LITE_INSTRUCTIONS_FALLBACK")
+    putenv("LITE_INSTRUCTIONS_FILE", nil)
+    putenv("LITE_ROOT", base .. "/own")
+    -- test.sh 会带 LITE_INSTRUCTIONS_FALLBACK=0 进来（单测默认关兜底），先掀掉
+    putenv("LITE_INSTRUCTIONS_FALLBACK", nil)
+
+    -- 子目录里启动也要读到仓库根的 AGENTS.md（而且报出真正用的那个路径）
+    local up = Prompt.project_context(base .. "/proj/sub/deep")
+    check(up and up.content:find("PROJ-ROOT-MARKER", 1, true) ~= nil,
+        "instructions walk up to the project root")
+    check(up and up.path == base .. "/proj/AGENTS.md",
+        "instructions report the file actually used")
+    -- 项目自己的规则优先于 lite 自带的通用规则
+    check(not (up and up.content:find("LITE-OWN-MARKER", 1, true)),
+        "project instructions win over the bundled ones")
+    -- 项目层没有 → 落到 lite 自带那份（家目录、serve workdir 就靠这条）
+    local own = Prompt.project_context(base .. "/bare/deep")
+    check(own and own.content:find("LITE-OWN-MARKER", 1, true) ~= nil,
+        "instructions fall back to LITE_ROOT/AGENTS.md")
+    -- 兜底可关：十几 KB 的通用规则在临时目录里是白付的前缀成本
+    putenv("LITE_INSTRUCTIONS_FALLBACK", "0")
+    check(Prompt.project_context(base .. "/bare/deep") == nil,
+        "instructions fallback can be turned off")
+    -- 显式 LITE_INSTRUCTIONS_FILE 最高优先，且 /dev/null 表示关掉
+    putenv("LITE_INSTRUCTIONS_FALLBACK", nil)
+    putenv("LITE_INSTRUCTIONS_FILE", "/dev/null")
+    check(Prompt.project_context(base .. "/proj/sub/deep") == nil,
+        "LITE_INSTRUCTIONS_FILE=/dev/null disables instructions")
+    putenv("LITE_INSTRUCTIONS_FILE", base .. "/proj/AGENTS.md")
+    local forced = Prompt.project_context(base .. "/bare/deep")
+    check(forced and forced.content:find("PROJ-ROOT-MARKER", 1, true) ~= nil,
+        "LITE_INSTRUCTIONS_FILE overrides the search")
+
+    putenv("LITE_INSTRUCTIONS_FILE", old_file)
+    putenv("LITE_ROOT", old_root)
+    putenv("LITE_INSTRUCTIONS_FALLBACK", old_fb)
+    os.execute("rm -rf " .. shq(base))
+
     -- system prompt 必须是稳定前缀：时间、轮次等易变内容每轮变一次，
     -- 前缀缓存就整条废掉（真实 API 实测命中率从 97% 掉到 71%）。
     -- 时钟改放每轮末尾的 <runtime> 块，system 里逐字节不许变。

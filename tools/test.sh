@@ -10,7 +10,11 @@ echo "== deps =="
 [ -f "$ROOT/build/liblite_cache.so" ] || "$ROOT/tools/build.sh"
 
 echo "== unit =="
-"$ROOT/tools/lite-lua" "$ROOT/tools/auto_unit.lua"
+# LITE_INSTRUCTIONS_FALLBACK=0：单测要**确定的** system prompt。不关的话，
+# cwd=/tmp 会兜底读到 $LITE_ROOT/AGENTS.md（十几 KB），compactor 预算下限
+# （floor = overhead*3）被顶高，所有"必然溢出"的压缩/窗口用例全部变"装得下"，
+# 报一堆假 FAIL。兜底本身另有专门用例覆盖（见 auto_unit.lua 的 instructions 段）。
+LITE_INSTRUCTIONS_FALLBACK=0 "$ROOT/tools/lite-lua" "$ROOT/tools/auto_unit.lua"
 
 echo "== charts =="
 # 54 卡 × 坏数据矩阵（空/全 0/单行/负数/1e12/字符串/nan）：崩、出 nan、点数爆炸都算失败。

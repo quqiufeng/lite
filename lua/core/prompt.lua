@@ -21,6 +21,27 @@ local function read_capped(path, max)
     return s
 end
 
+-- 项目规则文件名，按优先级查：AGENTS.md > CLAUDE.md > .lite/instructions.md
+local PROJECT_FILES = { "AGENTS.md", "CLAUDE.md", ".lite/instructions.md" }
+
+-- cwd 及其所有祖先目录，直到 /。只查 cwd 一层是早期实现：在 lua/core 这类子目录里
+-- 起 lite 就读不到仓库根的 AGENTS.md，表现是规则静默全丢（不报错、不提示），
+-- 所以补上向上遍历。只做去尾斜杠 + 已见目录去重（防 `//` 之类的环），不折叠 `..`。
+local function ancestors(cwd)
+    local out, seen = {}, {}
+    local dir = tostring(cwd or "."):gsub("/+$", "")
+    if dir == "" then dir = "/" end
+    while dir and not seen[dir] do
+        seen[dir] = true
+        out[#out + 1] = dir
+        if dir == "/" then break end
+        local parent = dir:match("^(.*)/[^/]+$")
+        if not parent or parent == "" then parent = "/" end
+        dir = parent
+    end
+    return out
+end
+
 function M.project_context(cwd)
     local explicit = os.getenv("LITE_INSTRUCTIONS_FILE")
     local candidates = {}
@@ -29,11 +50,21 @@ function M.project_context(cwd)
         if explicit:sub(1, 1) ~= "/" then explicit = tostring(cwd) .. "/" .. explicit end
         candidates = { explicit }
     else
-        candidates = {
-            tostring(cwd) .. "/AGENTS.md",
-            tostring(cwd) .. "/CLAUDE.md",
-            tostring(cwd) .. "/.lite/instructions.md",
-        }
+        for _, dir in ipairs(ancestors(cwd)) do
+            for _, name in ipairs(PROJECT_FILES) do
+                candidates[#candidates + 1] = dir .. "/" .. name
+            end
+        end
+        -- 兜底：lite 自带的那份（安装版是 $LITE_ROOT/AGENTS.md，仓库里是仓库根）。
+        -- 放在向上遍历之后，项目自己的规则永远优先于通用规则。
+        -- LITE_INSTRUCTIONS_FALLBACK=0 可关：这份有十几 KB，临时目录/回归测试里
+        -- 白付前缀 token，还会顶高 compactor 的预算下限（floor = overhead*3），
+        -- 把"一定溢出"的用例顶成"装得下"，掩盖真正的压缩行为。
+        local fb = os.getenv("LITE_INSTRUCTIONS_FALLBACK")
+        local root = os.getenv("LITE_ROOT")
+        if fb ~= "0" and fb ~= "false" and fb ~= "off" and root and root ~= "" then
+            candidates[#candidates + 1] = root:gsub("/+$", "") .. "/AGENTS.md"
+        end
     end
 
     local cap = tonumber(os.getenv("LITE_INSTRUCTIONS_CHARS")) or DEFAULT_PROJECT_CHARS
