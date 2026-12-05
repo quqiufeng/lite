@@ -357,18 +357,54 @@ if [ -d "$ROOT/third_party/ocr/models/ocr" ]; then
     fi
 fi
 
+# 收 NEEDED 闭包到 $DIST/lib，**递归不限层数**。
+# 只收一层的代价实测过：liblite_image → libwebp.so.7 → libsharpyuv.so.0 三层，
+# 包里有 webp 没有 sharpyuv，目标机 dlopen liblite_image 直接
+# `libsharpyuv.so.0: cannot open shared object file`（resize 全哑）。
+# 逐层展开到没有新 soname 为止；已在 DIST/lib 的跳过，天然去重也防环。
+bundle_closure() {
+    local -a pending=("$@") next=()
+    local f so path _ cp_n=0
+    while [ ${#pending[@]} -gt 0 ]; do
+        next=()
+        for f in "${pending[@]}"; do
+            while IFS=$'\t' read -r so path _; do
+                [ -n "${so:-}" ] || continue
+                case "$so" in
+                    libc.so.*|libm.so.*|libgcc_s.so.*|libpthread.so.*|libdl.so.*|librt.so.*|ld-linux*|libstdc++.so.*|libatomic.so.*) continue ;;
+                esac
+                [ -f "$DIST/lib/$so" ] && continue
+                [ -n "${path:-}" ] && [ -f "$path" ] || continue
+                cp -L "$path" "$DIST/lib/$so" && cp_n=$((cp_n + 1))
+                next+=("$path")
+            done < <(_needed_of "$f")
+        done
+        pending=()
+        [ ${#next[@]} -gt 0 ] && pending=("${next[@]}")
+    done
+    [ "$cp_n" -gt 0 ] && echo "package: lib/ 随包运行库闭包 +$cp_n（含间接依赖）"
+    return 0
+}
+
 if [ -f "$BUILD_DIR/liblite_image.so" ]; then
     cp "$BUILD_DIR/liblite_image.so" "$DIST/lib/"
-    while IFS=$'\t' read -r so path _; do
-        [ -n "${so:-}" ] || continue
-        case "$so" in
-            libc.so.*|libm.so.*|libgcc_s.so.*|libpthread.so.*|libdl.so.*|librt.so.*|ld-linux*) continue ;;
-        esac
-        if [ -n "${path:-}" ] && [ -f "$path" ]; then
-            cp -L "$path" "$DIST/lib/$so"
-        fi
-    done < <(_needed_of "$BUILD_DIR/liblite_image.so")
+    bundle_closure "$BUILD_DIR/liblite_image.so"
 fi
+
+# md2png 的 Markdown 解析靠 libmd4c（MIT，只依赖 libc）。目标机不一定装了
+# libmd4c0（125 实机就没装，md2png 直接报「缺 libmd4c」），所以随包一份：
+# helper/md2png.lua 走 libfind，$LITE_ROOT/lib/ 是它的第一候选。
+for _m in libmd4c.so.0; do
+    _msrc="$(_sysroot_find "$_m")"
+    if [ -z "$_msrc" ] && [ "$CROSS_PKG" = 0 ]; then
+        for _c in /usr/lib/*/"$_m" /lib/*/"$_m"; do
+            [ -f "$_c" ] && { _msrc="$_c"; break; }
+        done
+    fi
+    if [ -n "$_msrc" ] && [ -f "$_msrc" ] && [ ! -e "$DIST/lib/$_m" ]; then
+        cp -L "$_msrc" "$DIST/lib/$_m" && echo "package: 随包 $_m（md2png 的 GFM 解析）"
+    fi
+done
 
 # HTML→PNG 渲染后端：liblite_html.so + 它的私有依赖。
 #

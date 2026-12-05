@@ -167,11 +167,20 @@ local function md_to_html(src)
   cdef()
   cdef_attr()
   local md
-  for _, so in ipairs({ "libmd4c.so.0", "libmd4c.so", "md4c" }) do
-    local ok, l = pcall(ffi.load, so)
-    if ok then md = l break end
+  -- 优先走 libfind：它按 $LITE_ROOT/lib/ → build/ → 本树 → 裸名 找，安装版随包的
+  -- libmd4c.so.0 就躺在 $LITE_ROOT/lib/ 下（tools/package.sh 收）。裸 ffi.load 只看
+  -- ld.so 路径，目标机没 apt install libmd4c0 就必报「缺 libmd4c」——实测踩过。
+  local okf, libfind = pcall(require, "ffi.libfind")
+  if okf and libfind then
+    md = libfind.load("libmd4c.so.0")
   end
-  if not md then error("缺 libmd4c（apt/dnf 装 md4c 或 libmd4c0）") end
+  if not md then
+    for _, so in ipairs({ "libmd4c.so.0", "libmd4c.so", "md4c" }) do
+      local ok, l = pcall(ffi.load, so)
+      if ok then md = l break end
+    end
+  end
+  if not md then error("缺 libmd4c（apt/dnf 装 md4c 或 libmd4c0；安装版应在 $LITE_ROOT/lib/libmd4c.so.0）") end
   local out = {}
   local function emit(s) out[#out+1] = s end
   local raw = ffi.new("char[?]", #src + 1, src)

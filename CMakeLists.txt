@@ -60,6 +60,14 @@ set_target_properties(lite_image PROPERTIES
     OUTPUT_NAME lite_image
     BUILD_RPATH "$ORIGIN"
     INSTALL_RPATH "$ORIGIN")
+# 随包分发时 libpng/jpeg/webp 与 lite_image 同目录，靠 $ORIGIN 自解析。
+# 但默认生成的是 DT_RUNPATH，**不传递给依赖的依赖**：libwebp.so.7 自己要
+# libsharpyuv.so.0 时只看它自己的 RUNPATH（空），于是目标机报
+# `libsharpyuv.so.0: cannot open shared object file`。DT_RPATH（老 dtags）
+# 会沿着依赖链查找，正好补上这一层 —— 所以这里显式关掉 new-dtags。
+if(NOT APPLE)
+    target_link_options(lite_image PRIVATE "LINKER:--disable-new-dtags")
+endif()
 
 # TUI 文本内核（宽度/折行/cell/行内 diff）：纯 C，无外部依赖。
 # 对应 lua/ffi/tui.lua；找不到时 Lua 侧自动回退纯 Lua 实现。
