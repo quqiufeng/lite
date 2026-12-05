@@ -73,6 +73,13 @@ fi
 SYSROOT="$(cd "$SYSROOT" && pwd)"
 export LITE_SYSROOT="$SYSROOT"
 
+# 直调 ${TOOLCHAIN}-gcc 的地方（helper/*.c）也得吃同一套基线，否则用的是宿主
+# /usr/include：glibc 2.38+ 把头文件里的 strtol/sscanf 重定向到 __isoc23_*，
+# 编出来的 .so 在目标机（更老 glibc）加载即 undefined symbol。
+# 两份 -isystem 缺一不可：多架构布局下 bits/、sys/ 在 usr/include/<triplet>。
+CROSS_CFLAGS="--sysroot=$SYSROOT -isystem $SYSROOT/usr/include -isystem $SYSROOT/usr/include/$TOOLCHAIN"
+CROSS_LDFLAGS="-L$SYSROOT/usr/lib/$TOOLCHAIN -L$SYSROOT/lib/$TOOLCHAIN"
+
 echo "cross: 目标 $ARCH ($TOOLCHAIN)  sysroot=$SYSROOT"
 echo "cross: 产物 $BUILD_DIR"
 
@@ -160,7 +167,7 @@ build_helper_so() {
         out="$BUILD_DIR/helper/$name-$ts.so"
         # 每次只留最新一份：时间戳累积会让 package.sh 收进一堆历史副本。
         rm -f "$BUILD_DIR/helper/$name"-[0-9]*.so
-        "${TOOLCHAIN}-gcc" -shared -fPIC -O2 -o "$out" "$src" -lpthread -lm \
+        "${TOOLCHAIN}-gcc" $CROSS_CFLAGS $CROSS_LDFLAGS -shared -fPIC -O2 -o "$out" "$src" -lpthread -lm \
             || { echo "cross: [FAIL] helper/$name 交叉编译失败" >&2; return 1; }
         printf '{"so":"%s"}\n' "$(basename "$out")" > "$BUILD_DIR/helper/$name.json"
         m="$(elf_machine "$out" || true)"

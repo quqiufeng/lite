@@ -30,6 +30,36 @@ if(NOT EXISTS "${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu")
         "先造 sysroot（README「交叉编译」），或 export LITE_SYSROOT=/path/to/sysroot。")
 endif()
 
+# 编译基线：glibc 头必须从 sysroot 出，否则产物的 glibc 需求跟着宿主的
+# 交叉工具链走（实测 2.39），凭空要求 __isoc23_strtol@GLIBC_2.38 —— 在旧
+# 目标机上 dlopen 直接失败。两道闸缺一不可：
+#
+#   1) --sysroot：CMake 的 CMAKE_SYSROOT 只管 find_*（库/头搜索），不管编译器内建头。
+#   2) -isystem $SYSROOT/usr/include：Debian 交叉 gcc 把 -isystem
+#      /usr/aarch64-linux-gnu/include 硬编进了 spec，--sysroot 压不住它；命令行
+#      上的 -isystem 排在 spec 之前，夺回优先级后 glibc 头才真从 sysroot 出。
+#
+# 想要「不挑目标机 glibc 版本」，做法就是把 sysroot 换成一棵老基线的树
+# （如 bookworm 2.36），而不是静态链 glibc —— .so 插件 dlopen 进同一进程，
+# 链两份 libc 必然打架。验证：aarch64-linux-gnu-objdump -T x.so | grep GLIBC_
+#
+# 还要带上 $SYSROOT/usr/include/aarch64-linux-gnu：Debian 的 multiarch 布局把
+# bits/、gnu/、sys/ 这些架构相关头放在这里，只给 usr/include 会解析到 stdio.h
+# 却找不到 bits/stdio_lim.h（L_tmpnam 未声明）。
+set(_LITE_BASE_INC
+    "-isystem ${CMAKE_SYSROOT}/usr/include -isystem ${CMAKE_SYSROOT}/usr/include/aarch64-linux-gnu")
+set(CMAKE_C_FLAGS_INIT   "--sysroot=${CMAKE_SYSROOT} ${_LITE_BASE_INC}")
+set(CMAKE_CXX_FLAGS_INIT "--sysroot=${CMAKE_SYSROOT} ${_LITE_BASE_INC}")
+
+# 链接侧同理：交叉 gcc 把 /usr/aarch64-linux-gnu/lib 排在 sysroot 之前，
+# 于是 -lm 解析到工具链自带的 libm（2.39），fmodf 被记成 GLIBC_2.38。
+# 命令行 -L 排在 spec 之前，加这两行才真正用 sysroot 的库。
+set(_LITE_BASE_LIB
+    "-L${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu -L${CMAKE_SYSROOT}/lib/aarch64-linux-gnu")
+set(CMAKE_EXE_LINKER_FLAGS_INIT    "${_LITE_BASE_LIB}")
+set(CMAKE_SHARED_LINKER_FLAGS_INIT "${_LITE_BASE_LIB}")
+set(CMAKE_MODULE_LINKER_FLAGS_INIT "${_LITE_BASE_LIB}")
+
 set(CMAKE_C_COMPILER   aarch64-linux-gnu-gcc)
 set(CMAKE_CXX_COMPILER aarch64-linux-gnu-g++)
 set(CMAKE_AR           aarch64-linux-gnu-ar CACHE FILEPATH "")
