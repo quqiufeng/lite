@@ -85,7 +85,15 @@ static void handle(char *line, char *out, size_t ocap) {
   if (*text == 0) { snprintf(out, ocap, "{\"ok\":0,\"err\":\"empty text\"}"); return; }
 
   double t0 = now_ms();
-  const SherpaOnnxGeneratedAudio *a = SherpaOnnxOfflineTtsGenerate(g_tts, text, 0, speed);
+  // 旧入口 SherpaOnnxOfflineTtsGenerate() 在头里标了 deprecated；新入口 WithConfig
+  // 从同一版 c-api 起就有（/opt/sherpa-onnx 与 arm sysroot 里的 .so 都导出了它），
+  // 行为一致：sid/speed 透传，其余字段清零 = 库默认值。
+  SherpaOnnxGenerationConfig cfg;
+  memset(&cfg, 0, sizeof cfg);
+  cfg.sid = 0;
+  cfg.speed = speed;
+  const SherpaOnnxGeneratedAudio *a =
+      SherpaOnnxOfflineTtsGenerateWithConfig(g_tts, text, &cfg, NULL, NULL);
   double t1 = now_ms();
   if (!a || a->n <= 0) {
     snprintf(out, ocap, "{\"ok\":0,\"err\":\"generate failed\"}");

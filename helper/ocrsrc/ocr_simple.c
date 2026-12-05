@@ -77,6 +77,16 @@ static void resize_bilinear_u8(const unsigned char *src, int sw, int sh,
     }
 }
 
+/* ORT 的 STATUS 系列函数都返回 OrtStatus* 且带 __attribute__((warn_unused_result))：
+   直接忽略返回值既是编译告警，也是把错误吞掉（`(void)` 强转并不能消这个告警）。
+   统一走这个检查点：打印一次、释放 status、返回 -1。 */
+static int ort_ok(struct ocr_simple_t *h, OrtStatus *st, const char *what) {
+    if (!st) return 0;
+    fprintf(stderr, "[ocr] %s: %s\n", what, h->g->GetErrorMessage(st));
+    h->g->ReleaseStatus(st);
+    return -1;
+}
+
 static int load_model(struct ocr_simple_t *h, model_t *m, const char *path, int threads) {
     OrtStatus *st = h->g->CreateSession(h->env, path, h->opt, &m->sess);
     if (st) {
@@ -85,9 +95,11 @@ static int load_model(struct ocr_simple_t *h, model_t *m, const char *path, int 
         return -1;
     }
     OrtAllocator *al = NULL;
-    h->g->GetAllocatorWithDefaultOptions(&al);
-    h->g->SessionGetInputName(m->sess, 0, al, &m->in_name);
-    h->g->SessionGetOutputName(m->sess, 0, al, &m->out_name);
+    /* 失败时 m->sess 已经挂在 h 上，caller 的 destroy 会释放，这里只管报错。 */
+    if (ort_ok(h, h->g->GetAllocatorWithDefaultOptions(&al), "allocator") ||
+        ort_ok(h, h->g->SessionGetInputName(m->sess, 0, al, &m->in_name), "input name") ||
+        ort_ok(h, h->g->SessionGetOutputName(m->sess, 0, al, &m->out_name), "output name"))
+        return -1;
     (void)threads;
     return 0;
 }
@@ -110,9 +122,9 @@ static int run_model(struct ocr_simple_t *h, model_t *m, float *data,
     if (st) { fprintf(stderr, "[ocr] run: %s\n", g->GetErrorMessage(st)); g->ReleaseStatus(st); goto done; }
     if (g->GetTensorTypeAndShape(out, &info)) goto done;
     size_t nd = 0;
-    g->GetDimensionsCount(info, &nd);
+    if (ort_ok(h, g->GetDimensionsCount(info, &nd), "dims count")) goto done;
     if ((int)nd > max_out_dims) goto done;
-    g->GetDimensions(info, out_dims, nd);
+    if (ort_ok(h, g->GetDimensions(info, out_dims, nd), "dims")) goto done;
     float *p = NULL;
     if (g->GetTensorMutableData(out, (void **)&p)) goto done;
     *out_data = p;
@@ -134,13 +146,6 @@ done:
 
 /* ---------- DB 后处理 ---------- */
 typedef struct { int x0, y0, x1, y1; float score; } box_t;
-
-static int cmp_box(const void *a, const void *b) {
-    const box_t *p = a, *q = b;
-    int ya = p->y0 / 8, yb = q->y0 / 8;
-    if (ya != yb) return ya - yb;
-    return p->x0 - q->x0;
-}
 
 static int db_postprocess(const float *prob, int w, int h, float sx, float sy,
                           box_t *out, int maxout) {
@@ -271,10 +276,13 @@ ocr_simple_t *ocr_simple_create(const char *det, const char *rec, const char *di
     h->g = g;
     OrtStatus *st = g->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "ocr", &h->env);
     if (st) { fprintf(stderr, "[ocr] env: %s\n", g->GetErrorMessage(st)); g->ReleaseStatus(st); free(h); return NULL; }
-    g->CreateSessionOptions(&h->opt);
-    g->SetSessionGraphOptimizationLevel(h->opt, ORT_ENABLE_ALL);
-    g->SetIntraOpNumThreads(h->opt, 4);
-    g->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &h->mem);
+    if (ort_ok(h, g->CreateSessionOptions(&h->opt), "session options") ||
+        ort_ok(h, g->SetSessionGraphOptimizationLevel(h->opt, ORT_ENABLE_ALL), "graph opt level") ||
+        ort_ok(h, g->SetIntraOpNumThreads(h->opt, 4), "intra threads") ||
+        ort_ok(h, g->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &h->mem), "cpu mem info")) {
+        ocr_simple_destroy(h);
+        return NULL;
+    }
 
     if (load_model(h, &h->det, det, 4) || load_model(h, &h->rec, rec, 4)) {
         ocr_simple_destroy(h);

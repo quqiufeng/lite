@@ -54,12 +54,20 @@ static int file_ok(const char *p){
     return p && *p && access(p, R_OK) == 0;
 }
 
+// 路径拼接统一走这里。直接在调用点写 snprintf("%s/…") 会触发 -Wformat-truncation：
+// GCC 顺着 lite_buf[1024] 算出「1023 字符的 LITE_HOME + 后缀」装不下 —— 这些路径只用来
+// 试模型目录，截断的后果是「找不到模型」而不是越界，所以在这里一次说明并接受。
+static void fmt_path(char *out, size_t cap, const char *dir, const char *suffix){
+    int n = snprintf(out, cap, "%s%s", dir, suffix);
+    if (n < 0 || (size_t)n >= cap) out[cap ? cap - 1 : 0] = 0;  // 超长就截到缓冲末尾
+}
+
 // 一个目录里三件套齐了才算数（半套模型比没模型更难查：加载阶段才炸）
 static int try_dir(const char *dir, char *det, char *rec, char *keys, size_t cap){
     if (!dir || !*dir) return 0;
-    snprintf(det, cap, "%s/ch_PP-OCRv4_det_infer.onnx", dir);
-    snprintf(rec, cap, "%s/ch_PP-OCRv4_rec_infer.onnx", dir);
-    snprintf(keys, cap, "%s/ppocr_keys_v1.txt", dir);
+    fmt_path(det, cap, dir, "/ch_PP-OCRv4_det_infer.onnx");
+    fmt_path(rec, cap, dir, "/ch_PP-OCRv4_rec_infer.onnx");
+    fmt_path(keys, cap, dir, "/ppocr_keys_v1.txt");
     return file_ok(det) && file_ok(rec) && file_ok(keys);
 }
 
@@ -87,8 +95,8 @@ int main(int argc, char **argv){
 
     if (!det || !*det || !rec || !*rec || !keys || !*keys) {
         // 候选顺序：OCR_DIR > $LITE_HOME/models/ocr（安装版）> $HOME/models/ocr（盒子手工布局）> /data/models/ocr（本机）
-        snprintf(d_lite, sizeof d_lite, "%s/models/ocr", lite);
-        snprintf(d_home, sizeof d_home, "%s/models/ocr", home);
+        fmt_path(d_lite, sizeof d_lite, lite, "/models/ocr");
+        fmt_path(d_home, sizeof d_home, home, "/models/ocr");
         const char *dirs[4];
         int n = 0;
         const char *explicit = getenv("OCR_DIR");
