@@ -290,14 +290,13 @@ function M.strip_trigger(text, prefix)
     return (M.norm(t:gsub("^[:：,，.。%s]+", "")))
 end
 
--- 「模式开关命令」：全收模式下 #退出/#退出微信模式 也会被当成新消息抄下来，但它们必须
+-- 「模式命令」：全收模式下 `#退出`/`#微信模式` 也会被当成新消息抄下来，但它们必须
 -- **原样**贴给主进程（由 lua/tui/modecmd.lua 的 submit() 拦），不能包进「微信远程指令（…）」
 -- 外壳 —— 主进程只认整行命令，包了壳就退化成让模型念一句"退出"，模式根本关不掉。
--- 动词表不在这里复制：modecmd 是唯一一份（AGENTS §5）。拿不到就说 false，退回旧行为。
--- 手机上敲 # 也是麻烦事（全收模式本来就是为了免前缀）：裸词也算，但**整行必须就是那个词**。
+-- 词表不在这里复制：ON 取 tui.wxmode.ON_WORDS，OFF 取 tui.modecmd.OFF（AGENTS §5）。
+-- 手机上敲 # 也是麻烦事（全收模式本来就是为了免前缀）：开启的裸词也算，但**整行必须就是那个词**。
+-- 关闭只认带 # 的 `#退出`——裸「退出」太像正文，留给人让模型理解。
 -- 返回该透传的规范写法（带 #），不是模式命令返回 nil。
--- 词表一律不复制：ON 取 tui.wxmode.ON_WORDS，OFF 取 tui.modecmd.OFF（AGENTS §5）。
--- 裸「退出」**刻意不认**（它更像一句正文，留给人让模型理解）；带模式名的裸「退出微信」认。
 function M.mode_cmd_norm(text)
     local s = (M.norm(text or ""):gsub("＃", "#"))
     if s == "" then return nil end
@@ -310,11 +309,6 @@ function M.mode_cmd_norm(text)
     if type(WX) == "table" then
         for _, w in ipairs(WX.ON_WORDS or {}) do
             if (w:gsub("^#", "")) == s then return "#" .. s end
-        end
-    end
-    if type(MC) == "table" then
-        for _, v in ipairs(MC.OFF or {}) do
-            if s == v .. "微信" or s == v .. "微信模式" then return "#" .. s end
         end
     end
     return nil

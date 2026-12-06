@@ -78,16 +78,7 @@ function M.render(screen, y, w, ctx, info)
     end
     -- 微信模式：常驻轮询开着就常亮 WX，别让人猜「手机发的那句到底有没有人接」。
     local wx = info.wx and " WX" or ""
-    local watch = ""
-    if type(info.watchdog) == "number" then
-        watch = string.format(" watch:%ds", info.watchdog)
-    end
-    -- 监控开着要常亮：它会在你离开后自己发消息，状态栏不说等于偷偷动。
-    local mon = ""
-    if type(info.monitor) == "string" and info.monitor ~= "" then
-        mon = " " .. info.monitor
-    end
-    local right = mem .. cache .. ctxpct .. todo .. queued .. recall .. wx .. watch .. mon
+    local right = mem .. cache .. ctxpct .. todo .. queued .. recall .. wx
         .. " · " .. status .. " "
     local lw, rw = utf8.width_str(left), utf8.width_str(right)
     if lw + rw + 1 > w then

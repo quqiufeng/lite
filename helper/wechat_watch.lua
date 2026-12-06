@@ -12,7 +12,7 @@
 -- 当指令跑（回执只有 lite: 标记这一道闸）。**图片/文件/视频不处理**（用户定的：截图里的字、
 -- 文件名都不是指令）：判据见 helper/lib/wx_watch.lua:is_media + 剪贴板信号
 -- （图片右键「复制」出来是 image/png，没有文本）。
--- 「模式开关」不走通用外壳：#退出 / #退出微信模式 原样贴给主进程的 submit()（见
+-- 「模式命令」不走通用外壳：#退出 / #微信模式 原样贴给主进程的 submit()（见
 -- helper/lib/wx_watch_daemon.lua:dispatch 的 raw 分支），否则它只当普通任务交给模型。
 local function q(s) return "'" .. tostring(s):gsub("'", "'\\''") .. "'" end
 

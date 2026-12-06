@@ -99,12 +99,13 @@ eq(W.strip_trigger("lite 井号被吞", ""), "lite 井号被吞",
     "全收: OCR-dropped # left alone (model reads it)")
 eq(W.strip_trigger("，开头逗号", ""), "开头逗号", "全收: leading punctuation trimmed")
 
--- 模式开关命令（#退出/#退出微信模式）必须原样透传给主进程的 submit()，
+-- 模式命令（开启的 #微信模式、关闭的 #退出）必须原样透传给主进程的 submit()，
 -- 包进「微信远程指令（…）」外壳就只是一句话，模式关不掉。
-check(W.is_mode_cmd("#退出微信模式"), "mode cmd: #退出微信模式")
 check(W.is_mode_cmd("#退出"), "mode cmd: bare #退出")
-check(W.is_mode_cmd("#退出 微信模式"), "mode cmd: #退出 with space")
-check(W.is_mode_cmd("＃退出微信模式"), "mode cmd: fullwidth # (OCR)")
+check(W.is_mode_cmd("＃退出"), "mode cmd: fullwidth # (OCR)")
+-- 关闭只有这一条：带模式名的旧写法不认（会被当成正文抄给模型）
+check(not W.is_mode_cmd("#退出微信模式"), "mode cmd: 带模式名的旧写法不是命令")
+check(not W.is_mode_cmd("#退出 微信模式"), "mode cmd: #退出 with space is not a command")
 check(not W.is_mode_cmd("帮我退出一下这个目录"), "plain text is not a mode cmd")
 check(not W.is_mode_cmd("退出"), "verb without # is not a mode cmd")
 check(not W.is_mode_cmd(""), "empty is not a mode cmd")
@@ -112,8 +113,8 @@ check(not W.is_mode_cmd(""), "empty is not a mode cmd")
 eq(W.mode_cmd_norm("微信模式"), "#微信模式", "mode cmd: bare 微信模式 → #微信模式")
 eq(W.mode_cmd_norm("微信"), "#微信", "mode cmd: bare 微信")
 eq(W.mode_cmd_norm("wx"), "#wx", "mode cmd: bare wx")
-eq(W.mode_cmd_norm("退出微信模式"), "#退出微信模式", "mode cmd: bare 退出微信模式")
-eq(W.mode_cmd_norm("＃退出微信"), "#退出微信", "mode cmd: fullwidth #, bare-ish target")
+eq(W.mode_cmd_norm("＃退出"), "#退出", "mode cmd: fullwidth #")
+eq(W.mode_cmd_norm("退出微信模式"), nil, "mode cmd: 带模式名的旧写法不认")
 eq(W.mode_cmd_norm("帮我看看 /tmp"), nil, "mode cmd: 普通正文不是命令")
 eq(W.mode_cmd_norm("退出"), nil, "mode cmd: 裸「退出」刻意不认（像正文）")
 eq(W.mode_cmd_norm("微信模式 帮我清下 tmp"), nil, "mode cmd: 带尾巴不算命令")
@@ -149,38 +150,34 @@ check(half[1] and half[1].text:find("列一下 /tmp", 1, true) and not half[1].t
 eq(#W.blocks(boxes, { maxy = 60 }), 0, "maxy above everything yields no block")
 
 -- 微信模式的 TUI 开关（lua/tui/wxmode.lua）：命令识别 + 插件调用的成败判定。
--- 钉住：只认整行命令（别把「#微信模式总结一下」当开关）、off 的四套写法、
+-- 钉住：只认整行命令（别把「#微信模式总结一下」当开关）、
 -- 插件报错时 on 必须保持 false（否则状态栏亮着 WX 而守护进程根本没起来）。
--- 共用关闭动词（lua/tui/modecmd.lua）：三个模式同一套词，裸 #退出 交给 loop 一把全关。
+-- 关闭只有一条命令（lua/tui/modecmd.lua）：整行 `#退出`，把开着的模式一把全关。
 do
     local MC = require("tui.modecmd")
-    eq(table.concat(MC.OFF, ","), "退出,终止,关闭", "modecmd: 共用动词表")
-    for _, w in ipairs(MC.OFF) do
-        eq(MC.is("#" .. w .. "微信模式", { "微信" }), true, "modecmd is: " .. w .. "微信模式")
-        eq(MC.is("#" .. w .. "微信", { "微信" }), true, "modecmd is: " .. w .. "微信")
-        eq(MC.bare("#" .. w), true, "modecmd bare: #" .. w)
-        eq(MC.is("#" .. w .. "语音模式", { "微信" }), nil, "modecmd is: 不串模式(" .. w .. ")")
-    end
-    eq(MC.is("#退出", { "微信" }), nil, "modecmd is: 裸退出不是某模式")
-    eq(MC.bare("#退出微信模式"), nil, "modecmd bare: 带模式名不算裸")
+    eq(table.concat(MC.OFF, ","), "退出", "modecmd: 关闭词只有「退出」")
+    eq(MC.bare("#退出"), true, "modecmd bare: #退出")
+    eq(MC.command, MC.bare, "modecmd: command 与 bare 同一判据")
     eq(MC.bare("#退出  "), true, "modecmd bare: 尾部空白")
-    eq(MC.bare("#退出 微信模式 谢谢"), nil, "modecmd: 带尾巴不是命令")
+    -- 旧写法（带模式名/换动词/带尾巴）一律不再算命令
+    eq(MC.bare("#退出微信模式"), nil, "modecmd bare: 带模式名不算")
+    eq(MC.bare("#退出 微信模式"), nil, "modecmd bare: 空格+模式名不算")
+    eq(MC.bare("#终止"), nil, "modecmd bare: #终止 已去掉")
+    eq(MC.bare("#关闭"), nil, "modecmd bare: #关闭 已去掉")
+    eq(MC.bare("#退出 谢谢"), nil, "modecmd: 带尾巴不是命令")
     eq(MC.bare("退出"), nil, "modecmd: 缺 # 不算")
-    eq(MC.bare(nil), nil and true or nil, "modecmd: nil 安全")
+    eq(MC.bare(nil), nil, "modecmd: nil 安全")
 end
 
 do
     local Wx = require("tui.wxmode")
-    eq(Wx.command("#微信模式"), "on", "wx cmd #微信模式")
-    eq(Wx.command("  #wx \n"), "on", "wx cmd #wx with padding")
-    eq(Wx.command("#微信"), "on", "wx cmd #微信")
-    eq(Wx.command("#终止微信模式"), "off", "wx cmd 终止")
-    eq(Wx.command("#关闭微信模式"), "off", "wx cmd 关闭")
-    eq(Wx.command("#退出微信"), "off", "wx cmd 退出(短写)")
-    eq(Wx.command("#退出微信模式"), "off", "wx cmd 退出+模式")
-    eq(Wx.command("  #退出 微信模式 "), "off", "wx cmd 退出+空格+模式")
-    eq(Wx.command("#退出语音模式"), nil, "wx cmd: 别的模式不归这里")
-    eq(Wx.command("#退出"), nil, "wx cmd: 裸 #退出 归 loop 统一处理")
+    eq(Wx.command("#微信模式"), true, "wx cmd #微信模式")
+    eq(Wx.command("  #wx \n"), true, "wx cmd #wx with padding")
+    eq(Wx.command("#微信"), true, "wx cmd #微信")
+    -- 关闭不在这个模块：只认 `#退出`，loop 一把全关
+    eq(Wx.command("#退出"), nil, "wx cmd: #退出 归 loop")
+    eq(Wx.command("#退出微信模式"), nil, "wx cmd: 带模式名的旧写法不认")
+    eq(Wx.command("#终止微信模式"), nil, "wx cmd: 换动词的旧写法不认")
     eq(Wx.command("#微信模式总结一下"), nil, "wx cmd: 带尾巴不是开关")
     eq(Wx.command("#监工模式"), nil, "wx cmd: 监工模式不归这里")
     eq(Wx.command(""), nil, "wx cmd: 空串")

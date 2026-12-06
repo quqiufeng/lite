@@ -13,8 +13,6 @@ local HelpView = require("tui.help_view")
 local ApprovalView = require("tui.approval_view")
 local Complete = require("tui.complete")
 local SessionView = require("tui.session_view")
-local Watchdog = require("tui.watchdog")
-local Monitor = require("tui.monitor")
 local WxMode = require("tui.wxmode")
 local ModeCmd = require("tui.modecmd")
 local Modes = require("core.modes")
@@ -125,56 +123,9 @@ function M.run(ctx, agent, memory, opts)
     local mem_count = 0
     local recall_stat
     local last_stats = -1
-    -- 监工模式：定时替你发「继续」（见 lua/tui/watchdog.lua）。
-    -- 这一轮是不是监工催出来的：是的话收尾才看模型有没有写 #完成。
-    local watchdog = Watchdog.new()
-    local watchdog_inflight = false
-
-    -- 开关状态落 mem，`reboot` / 换回该会话时自动接上（能力靠重启更新，状态不该被重启抹掉）。
-    -- 键走 /agent/session/<sid>/watchdog —— **不是** working/：working/ 在召回白名单里
-    -- （权重 0.9），把「监工开着」注入 prompt 纯噪声；todos 走的也是这条旁路键。
-    local function watchdog_save(now)
-        local id = ctx.session and ctx.session.id
-        if not (memory and id) then return end
-        local ttl = (memory.TTL and memory.TTL.long) or 0
-        memory:put("/agent/session", id .. "/watchdog", watchdog:state(now), ttl)
-    end
-
-    local function watchdog_load(id)
-        id = id or (ctx.session and ctx.session.id)
-        local st = (memory and id) and memory:get("/agent/session", id .. "/watchdog") or nil
-        watchdog:restore(st)
-        return watchdog.on
-    end
-
-    watchdog_load()
-
-    -- 持续监控：定时唤醒 + 模型自己判「完成没完成」+ 自动停（见 lua/tui/monitor.lua）。
-    -- 和监工模式不是一回事：监工只看「lite 空闲」就发「继续」，没有完成判据，只能手动关；
-    -- 监控每轮注入「指令 + 上次结论 + 剩余轮次」，模型末行标记决定 stop 还是下一个 sleep。
-    -- 落盘键和 watchdog 分开：两套开关互不相干，关一个不会顺手把另一个带走。
-    local monitor = Monitor.new()
-    local monitor_inflight = false   -- 当前这一轮是不是监控注入的（决定收尾要不要 result）
-    -- 收尾要拿「这一轮模型到底说了什么」来判完成没完成。delta 是流式碎片，
-    -- 拼接后按助消息边界翻页：turn_scratch 收当前这条，turn_reply 留最后一条完整的。
-    -- 两个消费者共用这一份（监工看末行 #完成，监控看末行 #监控…），所以名字不挂任何一方。
+    -- 一轮里模型说了什么：delta 是流式碎片，收尾时翻页成「最后一条完整答复」。
+    -- 这份只留给状态栏/转录用，不参与任何判定。
     local turn_scratch, turn_reply = "", ""
-
-    local function monitor_save(now)
-        local id = ctx.session and ctx.session.id
-        if not (memory and id) then return end
-        local ttl = (memory.TTL and memory.TTL.long) or 0
-        memory:put("/agent/session", id .. "/monitor", monitor:state(now), ttl)
-    end
-
-    local function monitor_load(id)
-        id = id or (ctx.session and ctx.session.id)
-        local st = (memory and id) and memory:get("/agent/session", id .. "/monitor") or nil
-        monitor:restore(st)
-        return monitor.on
-    end
-
-    monitor_load()
 
     -- 微信模式：手机→文件传输助手→本机执行（常驻轮询在进程外，见 helper/wechat_watch.lua）。
     -- 插件按名调用（core/tools.lua:execute），清单里没它也能调，插件被删就报一句错。
@@ -262,8 +213,6 @@ function M.run(ctx, agent, memory, opts)
         end
         -- 换会话必须重接 usage，否则状态栏会带着上一个会话的账继续累加。
         agent:restore_usage()
-        watchdog_load(id)   -- 每个会话各带一份监工开关，切回来接着催
-        monitor_load(id)    -- 监控同理：状态跟着会话走，否则切回去就断了
         if agent.tools and agent.tools.todos then
             agent.tools.todos:load()
             ctx:emit("todos", ctx.session.todos)
@@ -285,8 +234,6 @@ function M.run(ctx, agent, memory, opts)
             memory:ensure_session(id, ctx.session.cwd, ctx.session.model)
         end
         agent:restore_usage()
-        watchdog_load(id)   -- 新会话没有落盘状态 → 落到关闭态，不会把上个会话的催命带过来
-        monitor_load(id)    -- 同上：新会话没有监控状态 → 关闭态
         if agent.tools and agent.tools.todos then
             agent.tools.todos:load()
             ctx:emit("todos", ctx.session.todos)
@@ -383,7 +330,7 @@ function M.run(ctx, agent, memory, opts)
     ctx:on("assistant", function()
         transcript:end_reasoning()
         transcript:end_stream()
-        -- 一条助手消息收尾：把它翻成「最后一条完整答复」，监控收尾时读这个。
+        -- 一条助手消息收尾：把它翻成「最后一条完整答复」备查（判定不读它）。
         if turn_scratch ~= "" then
             turn_reply, turn_scratch = turn_scratch, ""
         end
@@ -493,39 +440,7 @@ function M.run(ctx, agent, memory, opts)
         end
         transcript:end_stream()
         last_escape = 0
-        -- 监工收尾：这一轮是监工催出来的才问一句「上下文说没说完」。判据不在监工手里：
-        -- 先看模型自己写的 todo 账本（全部 completed/cancelled = 硬证据），账本没账才看
-        -- 它末行有没有说 #完成。命中就关，不然只能等人回来敲 #退出监工模式，而监工的意义
-        -- 正是人不在。**退不退进程不在这儿决定**——那是模型调 shutdown 的事。
-        if watchdog_inflight then
-            watchdog_inflight = false
-            local out = Watchdog.outlet(turn_reply, ctx.session.todos)
-            if out then
-                watchdog:stop()
-                watchdog_save()
-                transcript:add("system", string.format("监工模式：%s，自动关闭%s",
-                    out.why == "ledger" and "上下文账本已清" or "模型判定已完成",
-                    out.reason ~= "" and ("（" .. out.reason .. "）") or ""))
-            end
-        end
-        -- 监控收尾：这一轮是监控注入的才判，用户自己发的消息别当监控结论。
-        -- 判定结果可能是「继续」或「没答」（后面都还要问：下一个 sleep 已在 tick 里排好），
-        -- 也可能是某条停止出口 —— 那就把原因说清楚，别让它悄悄停。
         turn_scratch = ""
-        if monitor_inflight then
-            monitor_inflight = false
-            local r = monitor:result(turn_reply)
-            if r ~= "continue" and r ~= "noanswer" then
-                transcript:add("system", Monitor.describe(monitor.reason, monitor))
-            elseif r == "noanswer" then
-                -- 没答不等于没问题：提示一行，别让「问了两轮没人应」变成静默。
-                transcript:add("system", string.format(
-                    "监控：第 %d/%d 轮没拿到明确答复（末行要写 %s/%s/%s），下一轮接着问",
-                    monitor.rounds, monitor.max_rounds, Monitor.DONE, Monitor.CONTINUE,
-                    Monitor.GIVEUP))
-            end
-            monitor_save()
-        end
     end
 
     local function on_resume(ok, y)
@@ -581,8 +496,7 @@ function M.run(ctx, agent, memory, opts)
         return true
     end
 
-    -- voice_on **不落盘**（和 watchdog/monitor 刻意不同）：那两个只是「定时注入一句话」，
-    -- 重启后接着催没有副作用；语音模式握着麦克风，重启后自动又开麦是在用户背后开设备。
+    -- voice_on **不落盘**：语音模式握着麦克风，重启后自动又开麦是在用户背后开设备。
     -- 所以重启 = 语音自动关，要接着用就再敲一次 #语音模式。
     local voice, voice_on = nil, false
     local function vmod()
@@ -605,25 +519,19 @@ function M.run(ctx, agent, memory, opts)
             vmod().stop()
             closed[#closed + 1] = "语音"
         end
-        if want.watchdog and watchdog.on then
-            watchdog:stop()
-            watchdog_save()
-            closed[#closed + 1] = "监工"
-        end
-        if want.monitor and monitor.on then
-            monitor:stop("manual")
-            monitor_save()
-            closed[#closed + 1] = "监控"
-        end
         -- 守护进程在进程外：on 只是内存开关，工具里 `wechat_watch start` 起的、或上次
         -- stop 没杀干净，都会留下「开关说没开、轮询还在跑」。所以两边都对账一遍。
         if want.wx and (wxmode.on or wxmode:running()) then
             closed[#closed + 1] = "微信（" .. wxmode:stop() .. "）"
             wx_save()
         end
-        local msg = #closed > 0
-            and ("已退出模式：" .. table.concat(closed, "、"))
-            or ("当前没有开着的模式（" .. Modes.describe(names or {}) .. "）")
+        -- 「没有开着的」这句别把名字表整个倒出来：全关时 names 是 nil，倒出来是空括号，
+        -- 指名关时倒出来又是「（语音、微信）」——读着像在说「语音、微信没开」，
+        -- 实际只说「你要关的那个没开」。所以只在指名时列出**被点的**那些。
+        local msg = #closed > 0 and ("已退出模式：" .. table.concat(closed, "、"))
+            or (names and #names > 0
+                and ("当前没有开着的模式：" .. Modes.describe(names))
+                or "当前没有开着的模式")
         transcript:add("system", msg)
         if draw then draw() end
         return msg
@@ -632,13 +540,15 @@ function M.run(ctx, agent, memory, opts)
     -- 模型侧入口。settings 是 core 与 tui 共享的那张表（settings.exit 同一条路子）。
     ctx.settings.on_mode_off = close_modes
 
+    -- 模型侧**没有**判定通道了：`modes` 的 result/note 两个参数随监工一起删掉——
+    -- 那是「到点自问自答」的残留，唯一消费者就是监工，留着只会让模型对着空气报结论。
+    -- 要不要收工，模型自己判断（该调 shutdown 就调，该继续干就继续干），不需要谁来记账。
+
     -- 此刻开着哪些模式。prompt.runtime_block 每轮把它写进上下文（「开着什么 + 拿什么关」），
     -- 否则模型只知道清单里有 modes 工具，不知道现在该不该用——表现是关早了，或者开着一直不管。
     -- 只读内存开关：wxmode:running() 要起子进程问插件，放每轮请求路径上太贵，留给 close_modes 对账。
     ctx.settings.mode_states = function()
         local on = {}
-        if watchdog.on then on[#on + 1] = "watchdog" end
-        if monitor.on then on[#on + 1] = "monitor" end
         if wxmode.on then on[#on + 1] = "wx" end
         if voice_on then on[#on + 1] = "voice" end
         return on
@@ -647,7 +557,7 @@ function M.run(ctx, agent, memory, opts)
     local function submit()
         local text = composer:get_text()
         if text == "" then return end
-        -- 关闭命令全区共用：「#退出<模式>」上面各模式自己认，「#退出」裸敲 = 把开着的都关掉。
+        -- 关闭模式只有一条命令：整行 `#退出`，把此刻开着的全关掉（tui/modecmd.lua）。
         if ModeCmd.bare(text) then
             composer:clear()
             close_modes(nil)
@@ -664,89 +574,35 @@ function M.run(ctx, agent, memory, opts)
             else
                 local ok, e = vm.start()
                 voice_on = ok and true or false
-                transcript:add("system", ok and "语音模式已开启:说话即转文字,再输入 #退出 或 #退出语音模式 关闭"
+                transcript:add("system", ok and "语音模式已开启:说话即转文字,再输入 #退出 关闭"
                     or ("语音不可用: " .. tostring(e)))
             end
             if draw then draw() end
             return
         end
-        if vcmd == "off" and voice_on then                -- 退出语音模式(不退出 lite)
+        -- 已删的模式（#监控 / #监工模式）在这里**必须拦住**：放它过去就成了一句普通聊天
+        -- 发给模型，等于把旧注入体原样塞回上下文。名字表见 core/modes.lua 的 REMOVED。
+        local gone = Modes.removed_input(text)
+        if gone then
             composer:clear()
-            voice_on = false
-            vmod().stop()
-            transcript:add("system", "语音模式已关闭")
+            transcript:add("system", gone)
             if draw then draw() end
             return
         end
-        -- 监工模式开关：#监工模式 开；#退出监工模式 关（动词共用，见 tui/modecmd.lua）
-        local wcmd = Watchdog.command(text)
-        if wcmd then
+        -- 微信模式只有开（#微信模式）；关走整行 `#退出`，上面 ModeCmd 那段一把全关。
+        if WxMode.command(text) then
             composer:clear()
-            if wcmd == "on" then
-                watchdog:start()
-                transcript:add("system", string.format(
-                    "监工模式已开启：每 %d 秒自动替你发一句「%s」（仅在空闲且输入框为空时发）。"
-                    .. "什么时候停由上下文说话：todo 全部完成/取消，或模型末行写 %s。"
-                    .. "手动关：#退出监工模式（#退出 一把全关）",
-                    watchdog.sec, Watchdog.TEXT, Watchdog.DONE))
-            else
-                watchdog:stop()
-                transcript:add("system", "监工模式已关闭")
-            end
-            watchdog_save()      -- 开着/关掉都要落盘，否则重启后又回到默认关闭
+            transcript:add("system", "微信模式启动中（拉起常驻轮询，约 1~3 秒）…")
             if draw then draw() end
-            return
-        end
-        -- 持续监控：#监控 <指令> [--every 秒] [--rounds N] 开；#退出监控 关。
-        -- 和监工模式的区别是「到点干什么」：监工发一句固定的「继续」，
-        -- 监控发「指令 + 上次结论 + 剩余轮次」并要求模型末行给三态标记，
-        -- 完成/放弃/停滞就自己停（见 lua/tui/monitor.lua）。
-        local mcmd = Monitor.command(text)
-        if mcmd then
-            composer:clear()
-            if mcmd == "off" then
-                if monitor.on then
-                    monitor:stop("manual")
-                    transcript:add("system", "监控已关闭（第 " .. monitor.rounds .. " 轮）")
-                else
-                    transcript:add("system", "监控本来就没开")
-                end
-            elseif mcmd == "on" then
-                transcript:add("system",
-                    "用法：#监控 <要盯的事> [--every 秒] [--rounds N]，例如"
-                    .. "「#监控 编译错误有没有修完 --every 120 --rounds 6」。"
-                    .. "关闭：#退出监控（#退出 一把全关）")
-            else
-                monitor:start(mcmd.text, { sec = mcmd.sec, rounds = mcmd.rounds })
-                transcript:add("system", string.format(
-                    "监控已开启：每 %d 秒重新检查一次，最多 %d 轮。每轮注入「指令 + 上次结论 + 剩余轮次」，"
-                    .. "模型判定完成后自己停（末行 " .. Monitor.DONE .. "）；"
-                    .. "连续 %d 轮结论不变视为停滞也会停。关闭：#退出监控",
-                    monitor.sec, monitor.max_rounds, Monitor.STALL))
-            end
-            monitor_save()
-            if draw then draw() end
-            return
-        end
-        -- 微信模式开关：#微信模式 开；#退出微信模式 关（动词共用，见 tui/modecmd.lua）
-        local xcmd = WxMode.command(text)
-        if xcmd then
-            composer:clear()
-            if xcmd == "on" then
-                transcript:add("system", "微信模式启动中（拉起常驻轮询，约 1~3 秒）…")
-                if draw then draw() end
-                local ok, msg = wxmode:start({
-                    interval = opts.wx_interval,
-                    port = opts.port,
-                })
-                transcript:add("system", ok
-                    and ("微信模式已开启：" .. msg
-                        .. "。手机给「文件传输助手」发什么就执行什么（不必 #lite 前缀）；"
-                        .. "输入 #退出微信模式 关闭（#退出 一把全关）")
-                    or ("微信模式起不来：" .. msg))
-            else
-                transcript:add("system", "微信模式已关闭：" .. wxmode:stop())
-            end
+            local ok, msg = wxmode:start({
+                interval = opts.wx_interval,
+                port = opts.port,
+            })
+            transcript:add("system", ok
+                and ("微信模式已开启：" .. msg
+                    .. "。手机给「文件传输助手」发什么就执行什么（不必 #lite 前缀）；"
+                    .. "输入 #退出 关闭")
+                or ("微信模式起不来：" .. msg))
             wx_save()            -- 开关状态跟会话走：重启/换回该会话自动接上
             if draw then draw() end
             return
@@ -1092,8 +948,6 @@ function M.run(ctx, agent, memory, opts)
                 ctxeng = agent and agent._compact_probe or nil,
                 todos = todo_items,
                 queue = #queue,
-                watchdog = watchdog.on and watchdog:left() or nil,
-                monitor = monitor:label(),
                 wx = wxmode.on,
                 spinner = busy and SPINNER[spinner_i + 1] or nil,
                 status = current_tool and ("tool:" .. current_tool) or nil,
@@ -1123,7 +977,7 @@ function M.run(ctx, agent, memory, opts)
             local ok, msg = wxmode:start({ interval = opts.wx_interval, port = opts.port })
             transcript:add("system", ok
                 and ("微信模式已开启：" .. msg
-                    .. "。手机给「文件传输助手」发什么就执行什么（不必 #lite 前缀）；#退出微信模式 关闭")
+                    .. "。手机给「文件传输助手」发什么就执行什么（不必 #lite 前缀）；#退出 关闭")
                 or ("微信模式起不来：" .. msg))
             wx_save()
         end
@@ -1133,7 +987,7 @@ function M.run(ctx, agent, memory, opts)
         wxmode.on = true
         wx_save()
         transcript:add("system", "微信模式：守护进程本来就在跑（" .. WxMode.head(wxmode:status())
-            .. "），已接上；#退出微信模式 关闭")
+            .. "），已接上；#退出 关闭")
     end
 
     while not quitting do
@@ -1217,43 +1071,9 @@ function M.run(ctx, agent, memory, opts)
 
         if memory then memory:tick() end
 
-        -- 监工心跳：只在「空闲 + 队列空 + 输入框空」时发，任何一项不满足就滑窗后推，
-        -- 所以它既不会打断在跑的工具，也不会抢你正在打的半句话。
-        if watchdog.on then
-            local idle = (not busy) and (not quitting) and #queue == 0 and composer:is_empty()
-            if watchdog:tick(os.time(), idle) then
-                transcript:add("system", string.format("监工模式 %d: 自动发送「%s」",
-                    watchdog.fired, Watchdog.TEXT))
-                -- 清掉上一条答复，这一轮的末行才是这一轮说的
-                -- （不然这轮只调工具没开口，会拿上一轮的话判 #完成）。
-                turn_reply, turn_scratch = "", ""
-                watchdog_inflight = true
-                start_prompt(Watchdog.prompt())
-                draw()
-            end
-        end
-
-        -- 监控心跳：到点先看「空闲 + 队列空 + 输入框空」——你在打字或 agent 正忙就滑窗后推，
-        -- 绝不抢你的话。注入的不是「继续」，而是带指令/上次结论/剩余轮次的自包含检查任务，
-        -- 完成与否由模型自己判（见 lua/tui/monitor.lua 头部的四条出口）。
-        if monitor.on then
-            local idle = (not busy) and (not quitting) and #queue == 0 and composer:is_empty()
-            -- 第三个参数 = 忙的是监控自己那一轮（那一轮的等待在上下文里，别再叠定时器）。
-            local ev = monitor:tick(os.time(), idle, monitor_inflight)
-            if ev == "fire" then
-                turn_reply, turn_scratch = "", ""
-                monitor_inflight = true
-                transcript:add("system", string.format("监控 %d/%d: 重新检查「%s」",
-                    monitor.rounds, monitor.max_rounds, tostring(monitor.text):sub(1, 40)))
-                start_prompt(monitor:prompt())
-                monitor_save()
-                draw()
-            elseif ev == "stopped" then
-                transcript:add("system", Monitor.describe(monitor.reason, monitor))
-                monitor_save()
-                draw()
-            end
-        end
+        -- 两条定时注入的路都删了（监控：到点自问自答 + 扫正文判完成；监工：空闲就补发
+        -- 一句「继续」）。它们共同的毛病是把节奏从人手里拿走——轮次被注入器推着走，
+        -- 模型只在数拍子。现在节奏由你按回车决定，人不在就没人催。
 
         -- reboot/shutdown 工具在上一轮置的标记：等这轮（含排队消息）收完尾再动，
         -- 否则排队里那句会丢。exit 优先——说了退出就不再换进程。

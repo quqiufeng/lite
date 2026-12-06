@@ -657,21 +657,19 @@ function M:schemas()
             type = "function",
             ["function"] = {
                 name = "modes",
-                description = "Turn off interactive TUI modes the user switched on — the "
-                    .. "same thing as the user typing `#退出[<mode>]`: watchdog(监工), "
-                    .. "monitor(监控), wx(微信), voice(语音). Does NOT exit the process "
-                    .. "(that is `shutdown`) and does not stop your own turn. Omit `mode` "
-                    .. "to switch off everything that is currently on. Use it when the "
-                    .. "work those modes were driving is finished, or when the user asks "
-                    .. "you to stop one of them.",
+                description = "Switch off interactive TUI modes (wx/微信, voice/语音). "
+                    .. "`mode` is the only parameter: it turns a mode off, nothing else. "
+                    .. "This is NOT a channel for reporting 'done / not done yet' — the "
+                    .. "monitor and watchdog modes are deleted and nothing reads a verdict "
+                    .. "any more. Same as the user typing `#退出`. Does NOT exit the "
+                    .. "process (that is `shutdown`) and does not stop your own turn.",
                 parameters = {
                     type = "object",
                     properties = {
                         mode = {
                             type = "string",
-                            description = "watchdog(监工) / monitor(监控) / wx(微信) / "
-                                .. "voice(语音) / all; comma-separated is accepted "
-                                .. "(e.g. \"wx,voice\"). Omit = all.",
+                            description = "wx(微信) / voice(语音) / all; comma-separated "
+                                .. "is accepted (e.g. \"wx,voice\"). Omit = all.",
                         },
                     },
                 },
@@ -2145,9 +2143,12 @@ function M:execute(name, args)
             local Modes = require("core.modes")
             local names, err = Modes.parse(args.mode)
             if not names then return "error: " .. err end
-            local fn = self.ctx and self.ctx.settings and self.ctx.settings.on_mode_off
+            local settings = self.ctx and self.ctx.settings or nil
+            -- 只有一个语义：关模式。曾经还有一条「报判定」（result/note），那是监工要的；
+            -- 监工删了就没人读判定，留着这参数只会让模型对着空气报结论。
+            local fn = settings and settings.on_mode_off
             if type(fn) ~= "function" then
-                return "no TUI attached (" .. tostring(names and Modes.describe(names))
+                return "no TUI attached (" .. tostring(Modes.describe(names))
                     .. "): these modes only exist in the interactive TUI, nothing to turn off here"
             end
             local ok, res = pcall(fn, names)

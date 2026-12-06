@@ -1,54 +1,37 @@
--- 模式开关命令的**共用**解析：语音 / 监工 / 微信三个模式共用一套关闭动词，
--- 写法统一成「#退出微信模式」「#退出监工模式」，裸「#退出」= 把开着的都关掉。
+-- 模式关闭命令：**只有一条** `#退出`（整行，裸敲），把此刻开着的模式全关掉。
 --
--- 为什么独立成模块：三份 command() 各写一套 OFF 词，用户就得为每个模式记一个词
--- （#终止监工 / #退出微信 / #关闭语音…），而且改一处漏两处。动词只此一份。
+-- 别再加变体：曾经有过共用动词表（退出/终止/关闭）和「#退出微信模式」这种带目标的写法，
+-- 用户要记 N 个词、代码里三份 command() 各认一套，最后只有一条能用。模式名由状态栏
+-- 和 `#退出` 的回复告诉人，不需要写进命令里。
 --
 -- 纯逻辑、不碰 io/终端：能在 tools/wx_watch_check.lua / tools/auto_unit.lua 里直接单测。
 local M = {}
 
--- 关闭动词：全部模式共用，谁也别自己造。
-M.OFF = { "退出", "终止", "关闭" }
+-- 唯一的关闭词。名字留给 wx_watch（手机侧）取，别在别处复制字面量。
+M.OFF = { "退出" }
 
 local function trim(s)
     if type(s) ~= "string" then return nil end
     return (s:gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
--- "#退出微信模式" / "#退出 微信模式" → "退出", "微信模式"
--- 不是关闭命令返回 nil；是但没带模式名，target 为空串。
+-- "#退出" → "退出", ""；其它一律 nil（带模式名/带尾巴都不算命令）。
 function M.off(s)
     s = trim(s)
     if not s or s:sub(1, 1) ~= "#" then return nil end
     for _, v in ipairs(M.OFF) do
-        local head = "#" .. v
-        if s:sub(1, #head) == head then
-            return v, (s:sub(#head + 1):gsub("^%s+", ""))
-        end
+        if s == "#" .. v then return v, "" end
     end
     return nil
 end
 
--- 这行是不是「关掉某个模式」且目标就是 name（"微信" 与 "微信模式" 等价）。
--- names 给短名就行：M.is(s, {"微信"}) 认 #退出微信 / #退出微信模式。
-function M.is(s, names)
-    local _, target = M.off(s)
-    if not target or target == "" then return nil end
-    for _, n in ipairs(names or {}) do
-        if target == n or target == n .. "模式" then return true end
-    end
-    return nil
-end
-
--- 裸「#退出」/「#终止」/「#关闭」：不分模式，把开着的全关掉。
+-- 整行就是关闭命令：命中 true，否则 nil（不返回 false：调用方拿它当「是不是」用，
+-- 单测也用 nil 判，混进 false 就得两套判据）。
 function M.bare(s)
-    local _, target = M.off(s)
-    return target == "" or nil
+    return M.off(s) and true or nil
 end
 
--- 「#退出 微信模式 谢谢」这类带尾巴的不算命令：整行必须是纯命令。
-function M.command(s)
-    return M.off(s) ~= nil
-end
+-- 同义（wx_watch 侧按「这行是不是模式命令」筛），保留名字免得两处判据分叉。
+M.command = M.bare
 
 return M

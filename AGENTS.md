@@ -54,20 +54,17 @@ MUST NOT：`python`/`sed -i` 改仓库文件（用 `edit`/`write`）；Chrome/We
 
 - **`cluster.sh`**：一行一槽 `<box>\t<dir>\t<prompt>[\t<task>]`，`local`/`-` 跑本机；并发度 = 槽数
   （`mem.lock` 定上限）；退出码 0 全 ok / 1 有任务失败 / 2 用法错误。字段与产物格式见其头注释。
-- **TUI 快捷开关**（`submit()` 先拦，不进模型）：`#语音模式`；`#监工模式`/`#退出监工模式` 每 180s 在空闲时
-  补发「继续」，何时停由上下文说：`todo` 账本全 completed/cancelled，或模型末行 `#完成`
-  （`lua/tui/watchdog.lua:settled/outlet`；监工**没有**自己的完成判据，也不按标记退进程，那由模型调 `shutdown`）；`#监控 <指令> [--every 秒] [--rounds N]` 每 N 秒注入
-  「指令+上次结论+剩余轮次」，模型末行 `#监控结束/放弃/继续` 自判完成，完成/停滞/轮次/时限四路自动停
-  （`lua/tui/monitor.lua`；与监工的区别是**有完成判据**，不是只看空闲；等待摆在上下文里——每轮先让模型
-  `sleep N`，人看得见这一拍在等，自己那一轮忙**不**后推 `next_at`，用户打字才后推）；`#微信模式`/`#退出微信模式`（`lite --wx` 起手同效）拉/收
+- **TUI 快捷开关**（`submit()` 先拦，不进模型）：`#语音模式`；`#微信模式`（`lite --wx` 起手同效）拉/收
   进程外的「文件传输助手」轮询（`lua/tui/wxmode.lua` + `helper/wechat_watch.lua`），手机发什么就执行
   （默认全收，不必 `#lite`；**图片/文件/视频不处理**，判据见 `helper/lib/wx_watch.lua:is_media`；
-  `#退出微信模式` 原样透传给主进程，开着状态栏亮 `WX`）；**输入框空时 Tab** 写 `cwd/.plan` 进只读模式，再按删掉退出，
-  放行清单见 `helper/plan.lua` 头注释。**终止模式 = 调 `modes` 工具**（`modes {}` 全关，
-  `modes {"mode":"wx"}` 单关，认 `watchdog/monitor/wx/voice/all`），等价于用户敲 `#退出<模式>`；
+  `#退出` 原样透传给主进程，开着状态栏亮 `WX`）；**输入框空时 Tab** 写 `cwd/.plan` 进只读模式，再按删掉退出，
+  放行清单见 `helper/plan.lua` 头注释。**终止模式 = 整行 `#退出`（人）或调 `modes` 工具（模型）**：
+  关闭命令只有这一条，`#退出微信模式`/`#终止`/`#关闭` 都已去掉；`modes {}` 全关，
+  `modes {"mode":"wx"}` 单关，认 `wx/voice/all`；
   有模式开着时 `runtime_block` 每轮把这句（开的是什么 + 用哪个参数关）写进上下文，别自己
   `bash` 去 kill 轮询进程。两条入口共用 `lua/tui/loop.lua:close_modes`，名字表 `lua/core/modes.lua`；
-  无 TUI（`--once`/serve）时工具直说关不了。
+  无 TUI（`--once`/serve）时工具直说关不了。**`modes` 只管关，没有 `result`/`note`**：
+  要不要收工由模型自己判断，不靠谁记账。
 - **HTML→PNG 三件套**走 `build/liblite_html.so`，与 `liblitehtml.so.0`/`libgumbo.so.0` 同目录靠 `$ORIGIN`：
   源码树要 `/opt/litehtml` 才能**编**，安装版不必也能**跑**；缺库别误读成「liblite_html 没编译」。
 - 工具输出 ≤32KB 头尾双端裁；`read` 文本限 workspace，图片可读 `$TMPDIR:/tmp:/var/tmp`，多文件用

@@ -5550,297 +5550,8 @@ int only_ab(int v) {
     end
 end
 
--- tui watchdog（监工模式：命令解析 + 只在空闲发「继续」）
-do
-    local W = require("tui.watchdog")
-    check(W.command("#监工模式") == "on", "watchdog command on")
-    check(W.command("  #监工模式  ") == "on", "watchdog command on trimmed")
-    check(W.command("#终止监工") == "off", "watchdog command off")
-    -- 关闭动词全局共用（tui/modecmd.lua）：带不带「模式」都得认
-    check(W.command("#退出监工") == "off", "watchdog command off (退出)")
-    check(W.command("#退出监工模式") == "off", "watchdog command off (退出+模式)")
-    check(W.command("#关闭监工") == "off", "watchdog command off (关闭)")
-    check(W.command("  #退出监工模式\t") == "off", "watchdog command off trimmed")
-    local MC = require("tui.modecmd")
-    for _, w in ipairs(MC.OFF) do
-        check(W.command("#" .. w) == nil, "watchdog off verb alone is not its command (" .. w .. ")")
-        check(W.command("#" .. w .. "微信模式") == nil, "watchdog ignores other mode (" .. w .. ")")
-    end
-    check(W.command("#监工") == nil, "watchdog command partial ignored")
-    check(W.command("帮我看看 #监工模式 怎么写的") == nil, "watchdog command mid-text ignored")
-    check(W.command(nil) == nil and W.command(123) == nil, "watchdog command non-string")
-
-    local wd = W.new(60)
-    check(not wd.on and wd:tick(0, true) == false, "watchdog idle before start")
-    wd:start(0)
-    check(wd.on and wd:left(0) == 60, "watchdog start arms deadline")
-    check(wd:tick(59, true) == false, "watchdog no fire before deadline")
-    check(wd:tick(60, true) == true, "watchdog fires when idle at deadline")
-    check(wd.fired == 1 and wd:left(60) == 60, "watchdog rearms after fire")
-    -- 忙：不催，且 deadline 后推，收工后要再等满一个周期
-    check(wd:tick(200, false) == false, "watchdog inactive while busy")
-    check(wd:tick(230, true) == false, "watchdog waits full period after busy")
-    check(wd:tick(260, true) == true, "watchdog fires after post-busy period")
-    wd:stop()
-    check(not wd.on and wd:left(0) == nil and wd:tick(99999, true) == false, "watchdog stop")
-    check(W.new(1).sec == 5, "watchdog minimum period clamps")
-
-    -- 落盘快照往返：开着 → 存 → 新实例恢复后仍开着且重新起完整周期；
-    -- 关掉/坏数据 → 恢复成关闭态（脏状态不许自己把「继续」发起来）。
-    wd:start(100)
-    local snap = wd:state(100)
-    check(snap.on == true and snap.sec == 60 and snap.ts == 100, "watchdog state snapshot")
-    local wd2 = W.new(180)
-    wd2:restore(snap, 100)
-    check(wd2.on and wd2.sec == 60 and wd2:left(100) == 60, "watchdog restore re-arms full period")
-    check(wd2:tick(159, true) == false and wd2:tick(160, true) == true, "watchdog restored fires on schedule")
-    wd:stop()
-    check(W.new(60):restore(wd:state(0), 0).on == false, "watchdog restore off snapshot stays off")
-    check(W.new(60):restore(nil, 0).on == false, "watchdog restore nil stays off")
-    check(W.new(60):restore({ on = "yes" }, 0).on == false, "watchdog restore junk stays off")
-
-    -- 出口：模型末行写 #完成 就自己关（不判完成过程，只看它自己说不说完）。
-    check(W.verdict("#完成：测试全绿") == "测试全绿", "watchdog verdict takes reason")
-    check(W.verdict("先说点别的\n#完成") == "", "watchdog verdict bare marker last line")
-    check(W.verdict("**#完成**") == "", "watchdog verdict tolerates markdown")
-    check(W.verdict("- #完成：收工") == "收工", "watchdog verdict tolerates bullet")
-    check(W.verdict("#完成\n后面还有话") == nil, "watchdog verdict only reads last line")
-    check(W.verdict("还没完，继续跑测试") == nil, "watchdog verdict plain reply is not done")
-    check(W.verdict("#完成了没") == "了没", "watchdog verdict is prefix match (tail becomes reason)")
-    check(W.verdict("#退出监工") == "", "watchdog verdict accepts 退出监工 alias")
-    check(W.verdict() == nil and W.verdict("   \n  ") == nil, "watchdog verdict empty stays nil")
-    -- 判据在上下文里：todo 账本（模型自己记的）结清就停催，账本没账才看末行标记。
-    check(W.settled({ { status = "completed" }, { status = "cancelled" } }) ~= nil,
-        "watchdog settled on fully closed ledger")
-    check(W.settled({ { status = "completed" }, { status = "pending" } }) == nil,
-        "watchdog not settled while one todo pending")
-    check(W.settled({ { status = "completed" }, { status = "in_progress" } }) == nil,
-        "watchdog not settled while one todo in progress")
-    check(W.settled({}) == nil and W.settled(nil) == nil and W.settled("x") == nil,
-        "watchdog empty/garbage ledger is not done (never kept books != finished)")
-    check(W.settled({ { status = "pending" } }) == nil, "watchdog single pending todo not done")
-
-    local o = W.outlet("还没完", { { content = "a", status = "completed" } })
-    check(o and o.why == "ledger", "watchdog outlet prefers ledger over marker")
-    o = W.outlet("#完成：收工", { { content = "a", status = "pending" } })
-    check(o and o.why == "marker" and o.reason == "收工", "watchdog outlet falls back to marker")
-    check(W.outlet("继续干活", {}) == nil, "watchdog outlet nil when context says nothing")
-    check(W.outlet(nil, nil) == nil, "watchdog outlet nil on empty state")
-
-    local p = W.prompt()
-    check(p:find(W.TEXT, 1, true) == 1, "watchdog prompt starts with TEXT")
-    check(p:find(W.DONE, 1, true) ~= nil, "watchdog prompt states the exit marker")
-    check(p:find("completed", 1, true) ~= nil, "watchdog prompt names the ledger exit")
-    check(p:find("shutdown", 1, true) ~= nil, "watchdog prompt leaves process exit to the model")
-    check(#p < 400, "watchdog prompt stays short")
-end
-
--- tui monitor（持续监控：定时唤醒 + 模型判完成 + 多条出口）
--- 分界：watchdog 只留一条「模型自己喊停」的出口（末行 #完成），monitor 还要注入自检任务、
--- 数轮次/停滞、判没答复，出口多得多。
-do
-    local Mon = require("tui.monitor")
-    local M = Mon.new(60, 12)
-
-    -- 命令解析：带指令 / 只给 #监控 / 带 --every --rounds / 关闭动词 / 不像命令。
-    local c = Mon.command("#监控 编译错误修完了吗 --every 120 --rounds 6")
-    check(type(c) == "table" and c.on and c.sec == 120 and c.rounds == 6
-        and c.text == "编译错误修完了吗", "monitor command parses flags")
-    check(Mon.command("#监控") == "on", "monitor command bare asks for usage")
-    check(Mon.command("  #监控 磁盘满了吗  ") ~= nil
-        and Mon.command("  #监控 磁盘满了吗  ").text == "磁盘满了吗", "monitor command trims")
-    check(Mon.command("#退出监控") == "off", "monitor command off")
-    check(Mon.command("#退出监控模式") == "off", "monitor command off (+模式)")
-    for _, v in ipairs({ "退出", "终止", "关闭" }) do
-        check(Mon.command("#" .. v .. "监控") == "off", "monitor off verb (" .. v .. ")")
-    end
-    check(Mon.command("#监控模式") == nil, "monitor does not squat watchdog-style 模式 name")
-    check(Mon.command("帮我加个 #监控 字样") == nil, "monitor command mid-text ignored")
-    check(Mon.command(nil) == nil and Mon.command(42) == nil, "monitor command non-string")
-    -- 英文头 #monitor 与 #监控 等价（watchdog 也认 #watchdog），另收 #monitor off。
-    local ce = Mon.command("#monitor 磁盘满了吗 --every=120 --rounds=4")
-    check(type(ce) == "table" and ce.text == "磁盘满了吗" and ce.sec == 120 and ce.rounds == 4,
-        "monitor #monitor head parses flags with =")
-    check(Mon.command("#monitor") == "on", "monitor #monitor bare asks for usage")
-    check(Mon.command("#monitor off") == "off", "monitor #monitor off closes")
-    check(Mon.command("#监控 编译过了吗 --every 30").sec == 30, "monitor --every without = still works")
-
-    -- 末行判据：契约是「末行只写三者之一」，判据就只能读末行——
-    -- 正文里复述一遍格式（模型常干）不许当成答复，否则方向是最坏的「提前收工」。
-    local k, v = Mon.judge("查完了。\n" .. Mon.DONE .. "：磁盘已降到 40%")
-    check(k == "done" and v == "磁盘已降到 40%", "monitor judge reads last line + verdict")
-    check(select(1, Mon.judge("我末行会写 " .. Mon.DONE .. "：结论\n" .. Mon.CONTINUE .. "：还在涨"))
-        == "continue", "monitor judge ignores marker mentioned in body")
-    check(Mon.judge("正文提到 " .. Mon.DONE .. " 这种标记\n结论：还在涨") == nil,
-        "monitor judge needs the marker on the last line")
-    check(select(1, Mon.judge("**" .. Mon.DONE .. "**：绿了")) == "done"
-        and select(2, Mon.judge("**" .. Mon.DONE .. "**：绿了")) == "绿了",
-        "monitor judge tolerates markdown wrap")
-    check(select(1, Mon.judge("- " .. Mon.CONTINUE .. "：还在涨")) == "continue",
-        "monitor judge tolerates list bullet")
-    -- 句尾写法仍认（那句在末行），同一末行多个标记取最靠后的那个。
-    check(select(1, Mon.judge("都清理完了 " .. Mon.DONE)) == "done",
-        "monitor judge accepts marker at end of last line")
-    check(select(1, Mon.judge("先继续 " .. Mon.CONTINUE .. " 再说 " .. Mon.DONE)) == "done",
-        "monitor judge takes the rightmost marker on a shared line")
-    check(Mon.judge(nil) == nil and Mon.judge("") == nil and Mon.judge("   \n \t\n") == nil,
-        "monitor judge empty stays nil")
-    check(Mon.judge(Mon.DONE) == "done" and select(2, Mon.judge(Mon.DONE)) == "",
-        "monitor judge bare marker gives empty verdict")
-
-    -- 硬件周期：不到点不发，忙/在打字就滑窗后推（绝不打断）。
-    check(not M.on and M:tick(0, true) == nil, "monitor inert before start")
-    M:start("磁盘会不会满", { sec = 60 }, 0)
-    check(M.on and M.rounds == 0 and M:left(0) == 60, "monitor start arms next wake")
-    check(M:tick(59, true) == nil, "monitor no fire before deadline")
-    check(M:tick(60, true) == "fire" and M.rounds == 1, "monitor fires and counts round")
-    check(M:tick(120, false) == nil and M:left(120) == 60,
-        "monitor busy slides window instead of firing")
-
-    -- 等待要摆在上下文里：每轮开头让模型自己跑 `sleep W`，人看得见这一拍在等。
-    -- W 封顶 100 = bash 工具的 120s 硬超时下面留余量（sleep 300 会被 exit 124 杀掉）。
-    check(Mon.wait_sec(5) == 5 and Mon.wait_sec(7.9) == 7, "monitor wait_sec floors")
-    check(Mon.wait_sec(300) == 100 and Mon.wait_sec(-3) == 0 and Mon.wait_sec(nil) == 0,
-        "monitor wait_sec clamps to 0..WAIT_MAX")
-    local W = Mon.new(5, 3):start("数数", {}, 0)
-    local pw = W:prompt(0)
-    check(pw:find("sleep 5", 1, true) ~= nil, "monitor prompt asks for an in-context sleep")
-    check(pw:find("先 sleep 5 秒再查", 1, true) ~= nil and pw:find("数数", 1, true) ~= nil,
-        "monitor sleep line sits with the instruction, not instead of it")
-    local W0 = Mon.new(0, 3):start("数数", {}, 0)
-    -- sec 本身在 new/start 里就有 5 秒地板，所以 `--every 0` 不是「不摆 wait 行」的入口；
-    -- prompt 只是照 self.sec 要一个 W，地板保证了不会出现 sleep 0。
-    check(W0.sec == 5 and W0:prompt(0):find("sleep 5", 1, true) ~= nil,
-        "monitor sec floor keeps the sleep line meaningful")
-
-    -- 自己那一轮忙不许后推 next_at：等待已经在上下文里等过了，再叠一拍就翻倍。
-    local O = Mon.new(60, 5):start("盯编译", {}, 0)
-    check(O:tick(60, true) == "fire" and O.next_at == 120, "monitor fire arms the next wake")
-    check(O:tick(90, false, true) == nil and O.next_at == 120,
-        "monitor own round does not slide the window")
-    check(O:tick(120, true) == "fire" and O.rounds == 2,
-        "monitor fires right after its own round, without a second wait")
-    -- 用户侧的活动仍然后推 —— 那才是「别抢人的话」。
-    check(O:tick(150, false, false) == nil and O.next_at == 210,
-        "monitor user activity still slides the window")
-
-    -- 注入体：必须自带指令、轮次预算、上次结论 —— 少了任何一项模型就得靠猜。
-    local p = M:prompt(120)
-    check(p:find("磁盘会不会满", 1, true) ~= nil, "monitor prompt carries the instruction")
-    check(p:find("还剩", 1, true) ~= nil and p:find("12", 1, true) ~= nil,
-        "monitor prompt carries budget")
-    check(p:find("第一轮", 1, true) ~= nil, "monitor prompt says first round")
-    check(p:find(Mon.DONE, 1, true) ~= nil and p:find(Mon.GIVEUP, 1, true) ~= nil
-        and p:find(Mon.CONTINUE, 1, true) ~= nil, "monitor prompt lists all three markers")
-    -- 轻量：注入的是「基于当前上下文的一次提醒」，不是每轮重灌一份说明文档。
-    check(#p < 400, "monitor first prompt stays small (" .. #p .. " bytes)")
-
-    -- 判定：#监控继续 记账且不停；结论照原样成为「上次结论」。
-    local r = M:result("查了一下，磁盘 71%，还在涨。\n" .. Mon.CONTINUE .. "：71% 仍在涨", 130)
-    check(r == "continue" and M.on and M.last == "71% 仍在涨", "monitor continue keeps running")
-    check(M:prompt(140):find("71% 仍在涨", 1, true) ~= nil, "monitor last verdict comes back in prompt")
-    -- 后续轮次必须比第一轮更短：说明只讲一次，之后只回放「指令+上次+三选一」。
-    check(#M:prompt(140) < #p and #M:prompt(140) < 300,
-        "monitor later prompt is lighter than the first")
-
-    -- 停滞：连续 K 轮结论一字不差 → 自己停（模型说「没完成」不能当唯一出口）。
-    local r2 = M:result(Mon.CONTINUE .. "：71% 仍在涨", 190)
-    check(r2 == "continue", "monitor stall not yet at threshold")
-    local r3 = M:result(Mon.CONTINUE .. "：71% 仍在涨", 250)
-    check(r3 == "stall" and not M.on and M.reason == "stall", "monitor stops on stall")
-    check(Mon.describe("stall", M):find("停滞", 1, true) ~= nil, "monitor stall message")
-
-    -- 完成：末行标记 → 立刻停，reason 与结论都留给人看。
-    local D = Mon.new(60, 12):start("磁盘会不会满", {}, 0)
-    D:tick(60, true)
-    local dr = D:result("已经清理完，降到 40%。\n" .. Mon.DONE .. "：磁盘已降到 40%", 70)
-    check(dr == "done" and not D.on and D.reason == "done", "monitor stops when model says done")
-    check(D.last == "磁盘已降到 40%", "monitor done keeps the verdict")
-    check(Mon.describe("done", D):find("40%", 1, true) ~= nil, "monitor done message carries verdict")
-
-    -- 放弃：模型说修不动 → 停，别继续烧轮次。
-    local G = Mon.new(60, 12):start("x", {}, 0)
-    G:tick(60, true)
-    check(G:result(Mon.GIVEUP .. "：需要你给 sudo 口令", 70) == "giveup" and not G.on,
-        "monitor stops when model gives up")
-
-    -- 轮次上限：模型一直说「没完成」也要能停。
-    local L = Mon.new(60, 2):start("x", {}, 0)
-    local n = 0
-    check(L:tick(60, true) == "fire", "monitor limit round 1")
-    check(L:result(Mon.CONTINUE .. "：第 1 轮", 70) == "continue", "monitor limit keeps going")
-    check(L:tick(120, true) == "fire", "monitor limit round 2")
-    local lr = L:result(Mon.CONTINUE .. "：第 2 轮", 130)
-    check(lr == "limit" and not L.on and L.reason == "limit", "monitor stops at round cap")
-    local L2 = Mon.new(60, 1):start("x", {}, 0)
-    L2:tick(60, true)
-    check(L2:result(nil, 70) == "limit", "monitor stops at cap even with empty reply")
-
-    -- 时限：一直忙（永远 idle=false）也必须按时停 —— 硬上限先于 idle 判定。
-    local E = Mon.new(60, 99):start("x", {}, 0)
-    local ev
-    for i = 1, 500 do
-        ev = E:tick(i * 60, false)
-        if ev == "stopped" then n = i; break end
-    end
-    check(ev == "stopped" and E.reason == "expired" and not E.on,
-        "monitor expires even while busy")
-
-    -- 出错（reply 为 nil）不算停滞：错误是自己的，别冤枉模型。
-    local N = Mon.new(60, 9):start("x", {}, 0)
-    N:tick(60, true)
-    N:result(Mon.CONTINUE .. "：一样的话", 70)
-    for i = 1, 5 do N:result(nil, 100 + i) end
-    check(N.on and N.stall == 1, "monitor error rounds do not count as stall")
-
-    -- 「完成了吗」必须得到**明确答复**才走下一轮：没有标记的自由文本不算答复——
-    -- 不停、不改上次结论、不计停滞，只在下一轮 prompt 里点它一次。
-    local A = Mon.new(60, 6):start("磁盘满了吗", {}, 0)
-    A:tick(60, true)
-    A:result(Mon.CONTINUE .. "：71%", 70)
-    A:tick(120, true)
-    check(A:result("查了一下，好像还行吧，应该没事。", 130) == "noanswer",
-        "monitor unmarked reply is not an answer")
-    check(A.on and A.last == "71%" and A.stall == 1 and A.noanswer == 1,
-        "monitor unmarked reply does not move last/stall")
-    local nag = A:prompt(140)
-    check(nag:find("没拿到明确答复", 1, true) ~= nil and nag:find("71%", 1, true) ~= nil,
-        "monitor prompt nags about the unanswered round")
-    check(nag:find("\n\n", 1, true) == nil, "monitor prompt has no blank line")
-    -- 明确答复（标记）才恢复计数，并让 noanswer 归零。
-    A:tick(180, true)
-    check(A:result(Mon.CONTINUE .. "：59%", 190) == "continue" and A.noanswer == 0,
-        "monitor marked reply clears noanswer")
-    check(A:prompt(200):find("没按格式", 1, true) == nil, "monitor prompt stops nagging once answered")
-    -- 没答也不能绕过轮次硬闸。
-    local C = Mon.new(60, 1):start("x", {}, 0)
-    C:tick(60, true)
-    check(C:result("嗯，在弄", 70) == "limit" and not C.on, "monitor noanswer still hits round cap")
-
-    -- 回归：正文复述一遍标记格式 ≠ 答复。早先是全文 find，这种回复会被判 done 直接收工
-    -- （最坏的方向：活没干完就停，人还不在）。现在只读末行 → continue。
-    local RG = Mon.new(60, 6):start("磁盘满了吗", {}, 0)
-    RG:tick(60, true)
-    check(RG:result("我先说清楚：末行我会写 " .. Mon.DONE .. "：<结论>\n" .. Mon.CONTINUE
-        .. "：刚查过，71% 还在涨", 70) == "continue" and RG.on,
-        "monitor body mention of the marker does not stop it")
-    check(RG.last == "刚查过，71% 还在涨", "monitor keeps the last-line verdict only")
-
-    -- 落盘往返：轮次/结论/剩余时限都接着算，不从头开始（重启不该白烧预算）。
-    local S = Mon.new(60, 6):start("盯编译", {}, 0)
-    S:tick(60, true)
-    S:result(Mon.CONTINUE .. "：还有 2 个错", 70)
-    local snap = S:state(70)
-    check(snap.on == true and snap.rounds == 1 and snap.text == "盯编译", "monitor state snapshot")
-    local R = Mon.new():restore(snap, 70)
-    check(R.on and R.rounds == 1 and R.last == "还有 2 个错", "monitor restore continues rounds")
-    check(R:left(70) == 60, "monitor restore re-arms one period")
-    check(R:prompt(80):find("还有 2 个错", 1, true) ~= nil, "restored monitor keeps context")
-    check(Mon.new(60):restore(nil, 0).on == false, "monitor restore nil stays off")
-    check(Mon.new(60):restore({ on = "yes" }, 0).on == false, "monitor restore junk stays off")
-    check(Mon.new(60):restore({ on = false, text = "x" }, 0).on == false,
-        "monitor restore off snapshot stays off")
-end
+-- tui watchdog（监工模式）的用例随模式本身删了：模块已不存在，
+-- 现在要验的是「敲 #监工模式 会被拦住并报已删除」，见下面 modes 那段。
 
 -- memdb：共享记忆库（append-only jsonl，多 agent 各写各的文件）
 do
@@ -6688,19 +6399,48 @@ do
     local function show(names)
         return names and table.concat(names, ",") or ""
     end
-    check(show(Modes.parse(nil)) == "watchdog,monitor,wx,voice", "modes parse nil = all")
-    check(show(Modes.parse("")) == "watchdog,monitor,wx,voice", "modes parse empty = all")
-    check(show(Modes.parse("all")) == "watchdog,monitor,wx,voice", "modes parse all alias")
-    check(show(Modes.parse("全部")) == "watchdog,monitor,wx,voice", "modes parse 全部 alias")
+    check(show(Modes.parse(nil)) == "wx,voice", "modes parse nil = all")
+    check(show(Modes.parse("")) == "wx,voice", "modes parse empty = all")
+    check(show(Modes.parse("all")) == "wx,voice", "modes parse all alias")
+    check(show(Modes.parse("全部")) == "wx,voice", "modes parse 全部 alias")
     check(show(Modes.parse("wx")) == "wx", "modes parse short name")
     check(show(Modes.parse("微信模式")) == "wx", "modes parse chinese alias")
     check(show(Modes.parse("监视")) == "", "modes parse unknown rejected")
-    local n, e = Modes.parse("watchdog, voice")
-    check(show(n) == "watchdog,voice", "modes parse comma separated")
-    check(Modes.describe(n) == "监工、语音", "modes describe labels")
+    local n, e = Modes.parse("voice, wx")
+    check(show(n) == "voice,wx", "modes parse comma separated")
+    check(Modes.describe(n) == "语音、微信", "modes describe labels")
     local _, err = Modes.parse("监视")
     check(err ~= nil and err:find("unknown mode", 1, true) ~= nil, "modes parse error names options")
     check(show(Modes.parse({ "wx", "wx" })) == "wx", "modes parse dedupes")
+    -- 已删除的模式名要给**专门**文案（说清「没了 + 该用什么」），不能只说 unknown mode：
+    -- 模型脑子里可能还留着 `#监控`，回一句泛泛的 unknown 它会以为是自己拼错了再猜一遍。
+    -- 两个定时注入器（monitor/监控、watchdog/监工）都删了，名字却留在模型/人的记忆里。
+    for _, gone in ipairs({ "monitor", "监控", "监控模式",
+                            "watchdog", "watch", "监工", "监工模式" }) do
+        local gn, ge = Modes.parse(gone)
+        check(gn == nil and ge:find("模式已删除", 1, true) ~= nil,
+            "modes parse removed mode " .. gone .. " explains itself")
+    end
+
+    local gone_msg = Modes.removed_input("#监控 数100个数 --every 5")
+    check(gone_msg ~= nil and gone_msg:find("已删除", 1, true) ~= nil,
+        "removed_input catches the old monitor command")
+    check(Modes.removed_input("#退出监控") ~= nil, "removed_input catches exit-monitor")
+    check(Modes.removed_input("#监工模式") ~= nil, "removed_input catches the old watchdog command")
+    check(Modes.removed_input("#退出监工") ~= nil, "removed_input catches exit-watchdog")
+    check(Modes.removed_input("#退出微信") == nil, "removed_input leaves the live modes alone")
+    check(Modes.removed_input("监控") == nil, "removed_input only touches # lines")
+    check(Modes.removed_input(nil) == nil, "removed_input tolerates nil")
+    -- 边界：名字只有出现在**命令开头**才算（否则一句正常提问会被吃掉）。
+    -- 旧实现是 `text:find(key, 1, true)` 子串匹配，`#检查 monitor 状态` 会被判成模式命令。
+    check(Modes.removed_input("#Watchdog") ~= nil, "removed_input is case insensitive")
+    check(Modes.removed_input("#退出 监工") ~= nil, "removed_input allows verb + space")
+    check(Modes.removed_input("#关闭监控模式") ~= nil, "removed_input strips the close verb")
+    check(Modes.removed_input("#检查 monitor 状态") == nil,
+        "removed_input does not eat a question that merely mentions the name")
+    check(Modes.removed_input("#看看 watch 日志") == nil,
+        "removed_input is not a substring match")
+    check(Modes.removed_input("#监控的话呢") == nil, "removed_input requires a boundary after the name")
 
     -- 工具侧：没有 TUI（--once / serve）时不能假装关掉了；有回调时把名字表交过去。
     local Tools = require("core.tools")
@@ -6739,8 +6479,8 @@ do
         "runtime block says which modes argument terminates them")
     check(rt2:find("`#退出`", 1, true) ~= nil and rt2:find("kill", 1, true) ~= nil,
         "runtime block maps to the user command and forbids kill")
-    pctx.settings.mode_states = function() return { "watchdog" } end
-    check(Prompt.runtime_block(pctx, {}):find('{"mode":"watchdog"}', 1, true) ~= nil,
+    pctx.settings.mode_states = function() return { "wx" } end
+    check(Prompt.runtime_block(pctx, {}):find('{"mode":"wx"}', 1, true) ~= nil,
         "runtime block names the single mode as the modes argument")
     pctx.settings.mode_states = function() return {} end
     check(Prompt.runtime_block(pctx, {}):find("currently ON", 1, true) == nil,
@@ -6752,3 +6492,4 @@ check(loadfile(root .. "/lua/main.lua") ~= nil, "load lua/main.lua")
 
 print(string.format("[unit] %d ok, %d fail", ok, fail))
 os.exit(fail == 0 and 0 or 1)
+

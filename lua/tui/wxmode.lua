@@ -2,24 +2,21 @@
 -- 真正的轮询在进程外（helper/lib/wx_watch_daemon.lua），这里只是开关 + 状态显示，
 -- 免得用户在 TUI 里还要记得敲 `wechat_watch action=start`。
 --
--- 与监工模式（lua/tui/watchdog.lua）同一套纪律：命令识别是纯逻辑、不碰 io，
+-- 与语音模式同一套纪律：命令识别是纯逻辑、不碰 io，
 -- 所以能在 tools/wx_watch_check.lua 里直接单测；插件调用走注入的 exec，
 -- 拿不到 tools 时降级成一句错误提示，不抛异常。
-local ModeCmd = require("tui.modecmd")
-
 local M = {}
 
--- 开启写法（关闭写法走共用的 modecmd：#退出微信模式 / #退出微信）。
+-- 开启写法。关闭不在这里：一条 `#退出` 归 tui/loop 统一处理（tui/modecmd.lua）。
 M.ON_WORDS = { "#微信模式", "#wx", "#微信" }
 
--- 返回 "on" / "off" / nil。
+-- 整行是开启命令就返回 true，否则 nil（关闭一律走 `#退出`）。
 function M.command(s)
     if type(s) ~= "string" then return nil end
     s = s:gsub("^%s+", ""):gsub("%s+$", "")
     for _, w in ipairs(M.ON_WORDS) do
-        if s == w then return "on" end
+        if s == w then return true end
     end
-    if ModeCmd.is(s, { "微信" }) then return "off" end
     return nil
 end
 
