@@ -156,8 +156,9 @@ function M.run(ctx, agent, memory, opts)
     local monitor = Monitor.new()
     local monitor_inflight = false   -- 当前这一轮是不是监控注入的（决定收尾要不要 result）
     -- 收尾要拿「这一轮模型到底说了什么」来判完成没完成。delta 是流式碎片，
-    -- 拼接后按助消息边界翻页：scratch 收当前这条，monitor_reply 留最后一条完整的。
-    local monitor_scratch, monitor_reply = "", ""
+    -- 拼接后按助消息边界翻页：turn_scratch 收当前这条，turn_reply 留最后一条完整的。
+    -- 两个消费者共用这一份（监工看末行 #完成，监控看末行 #监控…），所以名字不挂任何一方。
+    local turn_scratch, turn_reply = "", ""
 
     local function monitor_save(now)
         local id = ctx.session and ctx.session.id
@@ -377,14 +378,14 @@ function M.run(ctx, agent, memory, opts)
         if diff_auto then diff_view, diff_auto = nil, false end
         transcript:end_reasoning()
         transcript:stream_append(t)
-        monitor_scratch = monitor_scratch .. tostring(t)
+        turn_scratch = turn_scratch .. tostring(t)
     end)
     ctx:on("assistant", function()
         transcript:end_reasoning()
         transcript:end_stream()
         -- 一条助手消息收尾：把它翻成「最后一条完整答复」，监控收尾时读这个。
-        if monitor_scratch ~= "" then
-            monitor_reply, monitor_scratch = monitor_scratch, ""
+        if turn_scratch ~= "" then
+            turn_reply, turn_scratch = turn_scratch, ""
         end
     end)
     ctx:on("tool_start", function(name, args)
@@ -498,7 +499,7 @@ function M.run(ctx, agent, memory, opts)
         -- 正是人不在。**退不退进程不在这儿决定**——那是模型调 shutdown 的事。
         if watchdog_inflight then
             watchdog_inflight = false
-            local out = Watchdog.outlet(monitor_reply, ctx.session.todos)
+            local out = Watchdog.outlet(turn_reply, ctx.session.todos)
             if out then
                 watchdog:stop()
                 watchdog_save()
@@ -510,10 +511,10 @@ function M.run(ctx, agent, memory, opts)
         -- 监控收尾：这一轮是监控注入的才判，用户自己发的消息别当监控结论。
         -- 判定结果可能是「继续」或「没答」（后面都还要问：下一个 sleep 已在 tick 里排好），
         -- 也可能是某条停止出口 —— 那就把原因说清楚，别让它悄悄停。
-        monitor_scratch = ""
+        turn_scratch = ""
         if monitor_inflight then
             monitor_inflight = false
-            local r = monitor:result(monitor_reply)
+            local r = monitor:result(turn_reply)
             if r ~= "continue" and r ~= "noanswer" then
                 transcript:add("system", Monitor.describe(monitor.reason, monitor))
             elseif r == "noanswer" then
@@ -580,6 +581,9 @@ function M.run(ctx, agent, memory, opts)
         return true
     end
 
+    -- voice_on **不落盘**（和 watchdog/monitor 刻意不同）：那两个只是「定时注入一句话」，
+    -- 重启后接着催没有副作用；语音模式握着麦克风，重启后自动又开麦是在用户背后开设备。
+    -- 所以重启 = 语音自动关，要接着用就再敲一次 #语音模式。
     local voice, voice_on = nil, false
     local function vmod()
         if not voice then voice = require("core.voice") end
@@ -1222,7 +1226,7 @@ function M.run(ctx, agent, memory, opts)
                     watchdog.fired, Watchdog.TEXT))
                 -- 清掉上一条答复，这一轮的末行才是这一轮说的
                 -- （不然这轮只调工具没开口，会拿上一轮的话判 #完成）。
-                monitor_reply, monitor_scratch = "", ""
+                turn_reply, turn_scratch = "", ""
                 watchdog_inflight = true
                 start_prompt(Watchdog.prompt())
                 draw()
@@ -1236,7 +1240,7 @@ function M.run(ctx, agent, memory, opts)
             local idle = (not busy) and (not quitting) and #queue == 0 and composer:is_empty()
             local ev = monitor:tick(os.time(), idle)
             if ev == "fire" then
-                monitor_reply, monitor_scratch = "", ""
+                turn_reply, turn_scratch = "", ""
                 monitor_inflight = true
                 transcript:add("system", string.format("监控 %d/%d: 重新检查「%s」",
                     monitor.rounds, monitor.max_rounds, tostring(monitor.text):sub(1, 40)))
