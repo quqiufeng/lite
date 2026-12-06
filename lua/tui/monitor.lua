@@ -5,8 +5,9 @@
 --            而且「做完了」这个信号它看不见，唯一出口是手动 #退出监工模式。
 --   monitor  的判据是「模型自己说完成没完成」：每轮唤醒注入的是
 --            「指令 + 上次结论 + 剩余轮次」，模型答完由 result() 解析末行标记决定
---            —— 完成 → stop；没完成 → 下一个 sleep。这就是「智能」的全部来源：
---            不靠外层猜，靠模型每轮自己重新判断。
+--            —— 完成 → stop；没完成 → 下一个 sleep（这个等待由模型自己在上下文里
+--            跑一次 `sleep W`，人看得见；定时器只做兜底，见 M.WAIT_MAX）。这才是
+--            「智能」的来源：不靠外层猜，靠模型每轮自己重新判断。
 --
 -- 但**模型的判断不能当唯一起因**（它可能永远说「就快好了」），所以并列三条外部停止，
 -- 一条都不依赖模型自觉：
@@ -33,6 +34,20 @@ M.CONTINUE = "#监控继续"
 M.MARKS = {
     { "done", M.DONE }, { "giveup", M.GIVEUP }, { "continue", M.CONTINUE },
 }
+
+-- 等待摆在上下文里（见 self:prompt 的第一行）：每轮开头让模型自己跑一次 `bash sleep W`，
+-- 人能在转录里看见「这一拍在等」，而不是盯一个不动的屏幕。
+-- W 封顶 100：bash 工具是 `timeout 120` 硬超时（lua/core/tools.lua:M:bash），
+-- sleep 超过它会被 exit 124 杀掉、还得白烧一轮。间隔比 W 长的那部分由事件循环定时器补
+-- （next_at 到点才 fire），封顶只是把等待挪进上下文，不会让 cadence 变快。
+M.WAIT_MAX = tonumber(os.getenv("LITE_MONITOR_WAIT_MAX") or "") or 100
+
+function M.wait_sec(sec)
+    sec = tonumber(sec) or 0
+    if sec < 0 then sec = 0 end
+    if sec > M.WAIT_MAX then return M.WAIT_MAX end
+    return math.floor(sec)
+end
 
 local ModeCmd = require("tui.modecmd")
 
@@ -192,7 +207,12 @@ function M.new(sec, max_rounds)
     -- 一拍。返回 "fire"（该注入这一轮）/ "stopped"（触发了外部停止，看 self.reason）
     --    / nil（还不到点，或忙/有人在打字 → 滑窗后推，不打断）。
     -- 硬上限先于 idle 判定：agent 一直忙也要能按时停，不能因为忙就永远不停。
-    function self:tick(now, idle)
+    --
+    -- own_round：忙的是**监控自己刚注入的那一轮**（不是用户在打字/在跑别的活）。
+    -- 这种情况**不许后推 next_at**：后推就变成「这一轮跑完，再等满一拍」，
+    -- 而这一轮的等待本来就摆在上下文里（prompt 让模型自己 sleep），叠上定时器就翻倍。
+    -- 用户侧的活动（打字、排队消息、别的任务）仍然后推——那才是「别抢人的话」。
+    function self:tick(now, idle, own_round)
         if not self.on then return nil end
         now = now or os.time()
         if self.until_ts and now >= self.until_ts then
@@ -202,7 +222,7 @@ function M.new(sec, max_rounds)
             self:stop("limit", now); return "stopped"
         end
         if not idle then
-            self.next_at = now + self.sec
+            if not own_round then self.next_at = now + self.sec end
             return nil
         end
         if now < self.next_at then return nil end
@@ -228,6 +248,10 @@ function M.new(sec, max_rounds)
         local nag = (self.noanswer or 0) > 0
             and string.format("上一轮没拿到明确答复（第 %d 次），这一轮必须给出末行结论。",
                 self.noanswer) or ""
+        -- 等待要摆在上下文里：先跑一次 `bash sleep W` 再查，人看得见这一拍在等。
+        -- 一句话就够（注入体有 300 字节的轻量约束），理由写在 M.WAIT_MAX 上面。
+        local w = M.wait_sec(self.sec)
+        local wait = w > 0 and string.format("先 sleep %d 秒再查。", w) or ""
         local ask
         if self.last == nil then
             ask = "这件事现在算完成了吗？自己动手重新确认真实状态（该查就查，别凭记忆猜），"
@@ -238,8 +262,9 @@ function M.new(sec, max_rounds)
             ask = "这件事现在算完成了吗？重新确认状态后末行三选一："
                 .. M.DONE .. "／" .. M.CONTINUE .. "／" .. M.GIVEUP .. "：<一句话>"
         end
-        -- 空串不占行：nag 只在没答复时才有，硬 concat 会留个空行。
-        local rows, out = { head, last, nag, ask }, {}
+        -- 空串不占行：nag/wait 都是条件才有，硬 concat 会留个空行。
+        -- wait 放在 ask 前面最后一句：指令要落在离动作最近的地方，否则模型读到后面就丢了。
+        local rows, out = { head, last, nag, wait, ask }, {}
         for i = 1, #rows do
             if rows[i] ~= "" then out[#out + 1] = rows[i] end
         end

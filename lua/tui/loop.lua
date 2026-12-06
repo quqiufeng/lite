@@ -1238,7 +1238,8 @@ function M.run(ctx, agent, memory, opts)
         -- 完成与否由模型自己判（见 lua/tui/monitor.lua 头部的四条出口）。
         if monitor.on then
             local idle = (not busy) and (not quitting) and #queue == 0 and composer:is_empty()
-            local ev = monitor:tick(os.time(), idle)
+            -- 第三个参数 = 忙的是监控自己那一轮（那一轮的等待在上下文里，别再叠定时器）。
+            local ev = monitor:tick(os.time(), idle, monitor_inflight)
             if ev == "fire" then
                 turn_reply, turn_scratch = "", ""
                 monitor_inflight = true

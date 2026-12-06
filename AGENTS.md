@@ -58,7 +58,8 @@ MUST NOT：`python`/`sed -i` 改仓库文件（用 `edit`/`write`）；Chrome/We
   补发「继续」，何时停由上下文说：`todo` 账本全 completed/cancelled，或模型末行 `#完成`
   （`lua/tui/watchdog.lua:settled/outlet`；监工**没有**自己的完成判据，也不按标记退进程，那由模型调 `shutdown`）；`#监控 <指令> [--every 秒] [--rounds N]` 每 N 秒注入
   「指令+上次结论+剩余轮次」，模型末行 `#监控结束/放弃/继续` 自判完成，完成/停滞/轮次/时限四路自动停
-  （`lua/tui/monitor.lua`；与监工的区别是**有完成判据**，不是只看空闲）；`#微信模式`/`#退出微信模式`（`lite --wx` 起手同效）拉/收
+  （`lua/tui/monitor.lua`；与监工的区别是**有完成判据**，不是只看空闲；等待摆在上下文里——每轮先让模型
+  `sleep N`，人看得见这一拍在等，自己那一轮忙**不**后推 `next_at`，用户打字才后推）；`#微信模式`/`#退出微信模式`（`lite --wx` 起手同效）拉/收
   进程外的「文件传输助手」轮询（`lua/tui/wxmode.lua` + `helper/wechat_watch.lua`），手机发什么就执行
   （默认全收，不必 `#lite`；**图片/文件/视频不处理**，判据见 `helper/lib/wx_watch.lua:is_media`；
   `#退出微信模式` 原样透传给主进程，开着状态栏亮 `WX`）；**输入框空时 Tab** 写 `cwd/.plan` 进只读模式，再按删掉退出，

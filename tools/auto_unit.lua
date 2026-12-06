@@ -5697,6 +5697,33 @@ do
     check(M:tick(120, false) == nil and M:left(120) == 60,
         "monitor busy slides window instead of firing")
 
+    -- 等待要摆在上下文里：每轮开头让模型自己跑 `sleep W`，人看得见这一拍在等。
+    -- W 封顶 100 = bash 工具的 120s 硬超时下面留余量（sleep 300 会被 exit 124 杀掉）。
+    check(Mon.wait_sec(5) == 5 and Mon.wait_sec(7.9) == 7, "monitor wait_sec floors")
+    check(Mon.wait_sec(300) == 100 and Mon.wait_sec(-3) == 0 and Mon.wait_sec(nil) == 0,
+        "monitor wait_sec clamps to 0..WAIT_MAX")
+    local W = Mon.new(5, 3):start("数数", {}, 0)
+    local pw = W:prompt(0)
+    check(pw:find("sleep 5", 1, true) ~= nil, "monitor prompt asks for an in-context sleep")
+    check(pw:find("先 sleep 5 秒再查", 1, true) ~= nil and pw:find("数数", 1, true) ~= nil,
+        "monitor sleep line sits with the instruction, not instead of it")
+    local W0 = Mon.new(0, 3):start("数数", {}, 0)
+    -- sec 本身在 new/start 里就有 5 秒地板，所以 `--every 0` 不是「不摆 wait 行」的入口；
+    -- prompt 只是照 self.sec 要一个 W，地板保证了不会出现 sleep 0。
+    check(W0.sec == 5 and W0:prompt(0):find("sleep 5", 1, true) ~= nil,
+        "monitor sec floor keeps the sleep line meaningful")
+
+    -- 自己那一轮忙不许后推 next_at：等待已经在上下文里等过了，再叠一拍就翻倍。
+    local O = Mon.new(60, 5):start("盯编译", {}, 0)
+    check(O:tick(60, true) == "fire" and O.next_at == 120, "monitor fire arms the next wake")
+    check(O:tick(90, false, true) == nil and O.next_at == 120,
+        "monitor own round does not slide the window")
+    check(O:tick(120, true) == "fire" and O.rounds == 2,
+        "monitor fires right after its own round, without a second wait")
+    -- 用户侧的活动仍然后推 —— 那才是「别抢人的话」。
+    check(O:tick(150, false, false) == nil and O.next_at == 210,
+        "monitor user activity still slides the window")
+
     -- 注入体：必须自带指令、轮次预算、上次结论 —— 少了任何一项模型就得靠猜。
     local p = M:prompt(120)
     check(p:find("磁盘会不会满", 1, true) ~= nil, "monitor prompt carries the instruction")
