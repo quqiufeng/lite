@@ -24,9 +24,17 @@ local function root_of(env)
 end
 
 local function state_dir()
-    if os.getenv("LITE_WX_STATE") then return os.getenv("LITE_WX_STATE") end
+    -- 权威规则只有一处：lua/tui/wxmode.lua:state_dir（TUI、单测、本插件、daemon 都认它）。
+    -- 不一致就查不到同一个 daemon.pid —— 这边以为「没在跑」，那边说「已在跑」。
+    local ok, WX = pcall(require, "tui.wxmode")
+    if ok and type(WX) == "table" and WX.state_dir then return WX.state_dir() end
+    -- 兜底（插件在 lite 之外被 require 时）：同样的路径形状，空串一律当没设
+    local s = os.getenv("LITE_WX_STATE")
+    if s and s ~= "" then return s end
     local data = os.getenv("XDG_DATA_HOME")
-        or ((os.getenv("HOME") or "/tmp") .. "/.local/share")
+    if not data or data == "" then
+        data = (os.getenv("HOME") or "/tmp") .. "/.local/share"
+    end
     return data .. "/lite/wx-watch"
 end
 
@@ -51,13 +59,11 @@ end
 local function opts(a)
     local o = {}
     if a.interval then o[#o + 1] = "--interval " .. tonumber(a.interval) end
-    if a.port then o[#o + 1] = "--port " .. tonumber(a.port) end
     if a.prefix ~= nil then o[#o + 1] = "--prefix " .. q(a.prefix) end
     if a.chat then o[#o + 1] = "--chat " .. q(a.chat) end
     if a.same_after then o[#o + 1] = "--same-after " .. tonumber(a.same_after) end
     if a.hide == false then o[#o + 1] = "--no-hide" end
     if a.no_raise then o[#o + 1] = "--no-raise" end
-    if a.no_spawn then o[#o + 1] = "--no-spawn" end
     return table.concat(o, " ")
 end
 
@@ -73,7 +79,6 @@ M.schema = {
                 enum = { "start", "stop", "status", "once", "tail", "tray" },
                 description = "start=拉起常驻；stop=收掉；status=进程/日志；once=单轮试跑（默认只看不执行）；tail=看日志" },
             interval = { type = "integer", description = "轮询间隔秒，默认 10" },
-            port = { type = "integer", description = "serve 端口，默认 8765" },
             prefix = { type = "string", description = "触发前缀，默认空串=全收（发什么都执行）；给 #lite 则只认带前缀的" },
             chat = { type = "string", description = "目标会话名，默认 文件传输助手" },
             same_after = { type = "integer", description = "同一条文字多久之内不重复派发（秒），默认 60" },
@@ -81,7 +86,6 @@ M.schema = {
             dry_run = { type = "boolean", description = "start：true=只记录不执行（排错用）" },
             hide = { type = "boolean", description = "没新消息时是否最小化微信，默认 true；false=让它一直摊着" },
             no_raise = { type = "boolean", description = "true=不抢微信前台（窗口会遮挡，OCR 会读到别的窗口）" },
-            no_spawn = { type = "boolean", description = "true=不自动拉起 serve（没 serve 时退回一次性执行）" },
             lines = { type = "integer", description = "tail：日志行数，默认 40" },
         },
     },

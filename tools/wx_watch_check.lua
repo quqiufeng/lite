@@ -171,6 +171,14 @@ end
 
 do
     local Wx = require("tui.wxmode")
+    -- 别读**用户真的**状态目录：running() 现在看 daemon.pid + kill -0，机器上真开着微信
+    -- 模式时测试就会跟着那盏灯一起变，红的时候还查不出原因。给个空目录当隔离带。
+    local tdir = string.format("/tmp/lite-wx-unit-%d", os.time())
+    os.execute("mkdir -p " .. tdir .. " && rm -f " .. tdir .. "/daemon.pid")
+    local PF = tdir .. "/daemon.pid"
+    check(Wx.pidfile():find("/lite/wx%-watch/daemon%.pid$") ~= nil,
+        "wx pidfile: 默认路径与插件 state_dir 同一拼法")
+
     eq(Wx.command("#微信模式"), true, "wx cmd #微信模式")
     eq(Wx.command("  #wx \n"), true, "wx cmd #wx with padding")
     eq(Wx.command("#微信"), true, "wx cmd #微信")
@@ -193,7 +201,7 @@ do
         if args.action == "start" then alive = true; return "已启动：pid 7" end
         if args.action == "stop" then alive, stopped = false, true; return "已停止（pid 7）" end
         return alive and "状态：运行中（pid 7）\n状态目录：/tmp/x" or "状态：未运行\n状态目录：/tmp/x"
-    end)
+    end, PF)
     local ok, msg = m:start({ interval = 15 })
     check(ok and m.on and seen[1] == "wechat_watch" and mode == "start", "wx start: 走插件名 start")
     check(msg == "已启动：pid 7" and m.interval == 15, "wx start: 摘要 + 间隔记下")
@@ -209,7 +217,7 @@ do
         if args.action == "start" then return "已启动：pid 9" end
         if args.action == "stop" then return "已停止（pid 9）" end
         return "状态：运行中（pid 9）"
-    end)
+    end, PF)
     liar:start()
     local sres = liar:stop()
     check(liar.on == true, "wx stop: 复核仍在跑就不算关")
@@ -219,7 +227,7 @@ do
     local dead = Wx.new(function(_, args)
         if args.action == "status" then return "error: 没有 state 目录" end
         return "error: 找不到 daemon"
-    end)
+    end, PF)
     dead.on = true
     dead:stop()
     check(dead.on == false, "wx stop: 插件报错时按「没进程」收场")
@@ -234,6 +242,27 @@ do
     local none = Wx.new(nil)
     local nok = none:start()
     check(not nok and not none.on, "wx start: 没有工具入口时降级")
+
+    -- running() 的判据是 pidfile + kill -0，不是状态文本：文本一换措辞（或 tail 出来的
+    -- 日志里正好有「运行中」四个字）判断就跟着错。认错活的代价是去 kill 一个早没了的
+    -- pid、留下真在跑的进程；认错死的代价是状态栏不亮 WX 而轮询照样执行手机消息。
+    local function pidfile_write(v)
+        local f = io.open(tdir .. "/daemon.pid", "w")
+        if f then f:write(v .. "\n") f:close() end
+    end
+    local selfstat = io.open("/proc/self/stat", "r")
+    local me = selfstat and tonumber((selfstat:read("*l") or ""):match("^(%d+)"))
+    if selfstat then selfstat:close() end
+    local says_up = Wx.new(function() return "状态：运行中（pid 4242）" end, PF)
+    pidfile_write(tostring(4194304))    -- pid 上限之上：kill -0 必然不认
+    check(says_up:running() == false, "wx running: pidfile 说死了就不信那句「运行中」")
+    pidfile_write(tostring(me or 1))
+    check(Wx.new(function() return "状态：未运行" end, PF):running() == true,
+        "wx running: pidfile 里的活 pid 比文本可信")
+    os.remove(tdir .. "/daemon.pid")
+    check(says_up:running() == true, "wx running: 没有 pidfile 才退回问插件")
+
+    os.execute("rm -rf " .. tdir)
 end
 
 -- ④ 媒体消息（图片/文件/视频）：收到的图/文件不处理（用户定的）。

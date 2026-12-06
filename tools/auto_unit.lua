@@ -6487,6 +6487,57 @@ do
         "runtime block drops the line once every mode is off")
 end
 
+-- voice：采集循环活在进程外，最容易骗人的是「灯亮着、人已经死了」——TUI 状态栏说在听，
+-- 用户对着空气讲话，日志也不响。核心 voice.lua 原来一条测试都没有，所以只用假 pid 测
+-- 那条不该骗人的路径（真麦克风不在单测里碰）：清洗、死亡检测、死因、主动停。
+do
+    local V = require("core.voice")
+    local function trash(s) return s ~= nil and s:gsub("%s+$", "") end
+    -- 转写行清洗：SenseVoice 的 [0.0-1.5s] 时间戳与 <unk> 这类尖括号噪声要剥掉
+    check(trash(V.clean("  [0.0-1.5s] 帮我 <unk> 看下日志  ")) == "帮我 看下日志",
+        "voice clean strips timestamps and tags")
+    check(V.clean("...") == nil, "voice clean drops pure punctuation")
+    check(V.clean(nil) == nil, "voice clean tolerates nil")
+
+    local tmp = (os.getenv("TMPDIR") or "/tmp")
+    local vd = string.format("%s/lite-voice-unit-%d", tmp, os.time())
+    os.execute("rm -rf '" .. vd .. "'")
+    os.execute("mkdir -p '" .. vd .. "'")
+    local lf = io.open(vd .. "/ff.log", "w")
+    if lf then lf:write("ffmpeg: [alsa] Device or resource busy\n") lf:close() end
+    -- pid 上限之上的号 kill -0 必然不认，等于「跑完就死了」的循环，不依赖时序
+    local DEAD = 4194304
+    local why
+    V.on_stop = function(r) why = r end
+
+    V.dir, V.handle, V.pid, V.last_check = vd, "h", DEAD, nil
+    check(V.running() == false, "voice running() reports a loop that died on its own")
+    check(V.handle == nil and V.pid == nil, "voice running() clears the dead state")
+    check(why ~= nil and why:find("Device or resource busy", 1, true) ~= nil,
+        "voice reports the death reason (last log line, not the banner)")
+
+    -- UI 走的是 poll，不是 running：死亡必须在 poll 这条路上就发现，否则一分钟才亮一次
+    local ib = io.open(vd .. "/inbox.txt", "w")
+    if ib then ib:write("说点什么\n") ib:close() end
+    why = nil
+    V.dir, V.handle, V.pid, V.last_check, V.offset = vd, "h", DEAD, nil, 0
+    local lines = V.poll()
+    check(#lines == 1 and trash(lines[1]) == "说点什么",
+        "voice poll still returns the line written before the loop died")
+    check(why ~= nil and V.handle == nil, "voice poll notices the death (UI turns the light off)")
+
+    -- 主动关：不算死，不能把死因甩给用户；状态与 stop 文件都要落
+    why = "sentinel"
+    V.dir, V.handle, V.pid = vd, "h", DEAD
+    check(V.stop() == true, "voice stop returns ok")
+    check(io.open(vd .. "/stop", "r") ~= nil, "voice stop writes the stop file")
+    check(V.handle == nil and V.pid == nil, "voice stop clears the state")
+    check(why == nil, "voice stop is a deliberate stop, not a death")
+
+    os.execute("rm -rf '" .. vd .. "'")
+    V.dir, V.on_stop = nil, nil
+end
+
 -- entry
 check(loadfile(root .. "/lua/main.lua") ~= nil, "load lua/main.lua")
 

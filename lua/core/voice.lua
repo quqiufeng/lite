@@ -154,7 +154,9 @@ end
 -- 清洗输出：时间戳 / 语言标记 / 纯标点 / 单字符噪声
 function M.clean(s)
   if type(s) ~= "string" then return nil end
-  s = s:gsub("%[%d+%.%d+%-%d+%.%d+%]", " ")
+  -- 时间戳形状不止一种：[0.0-1.5] / [0.0-1.5s]（whisper 带单位、小数位也不定）。
+  -- 写死四位小数的老写法认不出带 s 的那种，时间戳就原样喂进模型。
+  s = s:gsub("%[%s*%d+[%d%.]*%s*%-%s*%d+[%d%.]*s?%s*%]", " ")
   s = s:gsub("<[^>]->", " ")
   s = s:gsub("%s+", " ")
   s = s:gsub("^%s+", ""):gsub("%s+$", "")
@@ -165,15 +167,31 @@ function M.clean(s)
   return s
 end
 
+-- 单引号 shell 转义：本函数里所有外部字符串（路径/命令/设备名）都从这里进 bash。
+-- 原来用 "%s" 直接插值，环境变量里带 " / $( ) 就成命令注入（LITE_VOICE_MIC 是用户
+-- 随手设的，不是可信输入）。Lua 的 %q 也不行：那是 Lua 字面量规则，不是 shell 的。
+local function shq(s)
+  return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+end
+
+-- 本进程 pid（LuaJIT 没有 os.getpid；只为了给语音临时目录起唯一名，读 /proc/self 够用）
+local function self_pid()
+  local f = io.open("/proc/self/stat", "r")
+  if not f then return 0 end
+  local l = f:read("*l") or ""
+  f:close()
+  return tonumber(l:match("^(%d+)")) or 0
+end
+
 -- 逐帧 VAD 分段：ffmpeg 持续出 16k/mono/s16le 裸流 → 每 0.5s 一帧算 RMS →
 -- 有声帧攒进 seg.pcm，尾静音满 tailf 帧才收尾；短于 minf 帧的碎片直接丢，
 -- 连续说到 maxf 帧强制切。转写在后台并发（最多 2 个），不堵录音管道。
 local function script(c, dir, asr)
   return (string.format([==[
 #!/bin/bash
-cd "%s" || exit 1
-FF="%s"             # ffmpeg（静态版可能没 alsa）
-BI="%s"             # 后端：sensevoice 时垫片直接吃裸 pcm，省掉一次 ffmpeg 转码
+cd %s || exit 1
+FF=%s             # ffmpeg（静态版可能没 alsa）
+BI=%s             # 后端：sensevoice 时垫片直接吃裸 pcm，省掉一次 ffmpeg 转码
 %s                  # ASR：每段起一次 SenseVoice CLI（CPU）
 FR=16000            # 0.5s s16le 16k mono
 TAIL=%d
@@ -341,10 +359,11 @@ while [ ! -f stop ]; do
     fi
     if [ $len -ge $MAXF ]; then flush; fi
   fi
-done < <("$FF" -nostdin -hide_banner -loglevel error -f %s -i "%s" -ar 16000 -ac 1 -f s16le pipe:1 2>>ff.log)
+done < <("$FF" -nostdin -hide_banner -loglevel error -f %s -i %s -ar 16000 -ac 1 -f s16le pipe:1 2>>ff.log)
 if [ $active -eq 1 ] && [ $len -ge $MINF ]; then flush; fi
 wait
-]==], dir, c.ff, M.backend(c), asr, c.tailf, c.minf, c.maxf, c.thr, c.incr and 1 or 0, c.stream and 1 or 0, c.blkf, c.fmt, c.mic))
+]==], shq(dir), shq(c.ff), shq(M.backend(c)), asr, c.tailf, c.minf, c.maxf, c.thr,
+      c.incr and 1 or 0, c.stream and 1 or 0, c.blkf, shq(c.fmt), shq(c.mic)))
 end
 
 -- 识别输入框里的语音指令：整行是标记，或标记跟在本轮转写文字后面。
@@ -376,17 +395,17 @@ end
 -- 反而更慢更不准，把"语音"听成"鱼阴"，所以不传）。
 local function asr_cmd(c)
   if M.backend(c) == "whisper" then
-    local args = string.format('-m %q -f "$1" -l %s -t %s -nt -np',
-      c.model, c.lang, c.thread)
+    local args = string.format('-m %s -f "$1" -l %s -t %s -nt -np',
+      shq(c.model), shq(c.lang), shq(c.thread))
     local p = c.prompt
     if (p == nil or p == "") and (c.lang == "zh" or c.lang == "cmn") then
       p = "以下是普通话的句子，使用简体中文。常用词：项目评审、材料、邮箱、会议、日程、待办、通知。"
     end
-    if p and p ~= "" then args = args .. string.format(' --prompt %q', p) end
-    return string.format("asr() { %q %s; }", c.bin, args)
+    if p and p ~= "" then args = args .. " --prompt " .. shq(p) end
+    return string.format("asr() { %s %s; }", shq(c.bin), args)
   end
-  return string.format("asr() { %q -m %q -f \"$1\" -l %s -t %s -ng; }",
-    c.bin, c.model, c.lang, c.thread)
+  return string.format("asr() { %s -m %s -f \"$1\" -l %s -t %s -ng; }",
+    shq(c.bin), shq(c.model), shq(c.lang), shq(c.thread))
 end
 
 -- 起常驻循环；重复 start 幂等
@@ -400,22 +419,51 @@ end
 
 -- 清理上一代 lite 留下的孤儿循环：重启后 TUI 的 voice_on 清零，但后台 bash 还活着、
 -- 占着麦克风，不清理的话新循环的 ffmpeg 会秒退（Device or resource busy）。
--- 只认「首词 bash、次词 = 某路径/loop.sh」的进程，绝不用宽匹配 —— 按组杀太容易连坐自己。
+-- 只认「首词 bash、次词 = **我们自己的**临时目录里的 loop.sh」的进程：早先只匹配
+-- `/loop%.sh$`，会把用户自己的 `bash ~/work/loop.sh` 一起 TERM 掉（同一个用户名下
+-- 谁都可以叫 loop.sh）。现在目录名带本进程 pid + 启动时刻（见 M.start），认得准。
 local function is_voice_loop(cl)
   local w = {}
   for t in cl:gmatch("[^%z%s]+") do w[#w + 1] = t if #w >= 2 then break end end
   if #w < 2 then return false end
   local base = w[1]:match("([^/]+)$") or w[1]
   if base ~= "bash" and base ~= "sh" then return false end
-  if not w[2]:match("/loop%.sh$") then return false end
-  return true
+  -- /tmp/lite-voice-<pid>-<epoch>/loop.sh ；老格式 /tmp/lite-voice-<epoch>/loop.sh 也认
+  return w[2]:match("^/tmp/lite%-voice%-(%d+)%-%d+/loop%.sh$") ~= nil
+    or w[2]:match("^/tmp/lite%-voice%-(%d+)/loop%.sh$") ~= nil
+end
+
+-- 老临时目录（一天以上、且不是活着的那个实例的）顺手清掉：每开一次语音模式就留一份
+-- wav/pcm/log，不清理就是几十 MB 起。只删 /tmp/lite-voice-<pid>-<epoch> 这一种形状，
+-- 目录里 pid 还活着就跳过（可能是另一个 lite 实例正在听）。
+local function sweep_dirs(keep)
+  local ph = io.popen("ls -1d /tmp/lite-voice-* 2>/dev/null")
+  if not ph then return end
+  local dirs = {}
+  for line in ph:lines() do
+    if line ~= "" and line ~= keep then dirs[#dirs + 1] = line end
+  end
+  ph:close()
+  local now = os.time()
+  for _, d in ipairs(dirs) do
+    local owner = tonumber((d:match("^/tmp/lite%-voice%-(%d+)")) or "")
+    local mt = io.popen("stat -c %Y " .. shq(d) .. " 2>/dev/null")
+    local ts = mt and tonumber((mt:read("*a") or ""):match("(%d+)")) or nil
+    if mt then mt:close() end
+    -- 归主还活着 → 是别的实例在用，别动
+    if not (owner and alive(owner)) and ts and now - ts > 86400 then
+      os.execute("rm -rf " .. shq(d))
+    end
+  end
 end
 
 local function reap_orphans()
   local ph = io.popen("ls -d /proc/[0-9]* 2>/dev/null")
   if not ph then return end
   local killed = 0
-  local me = tostring(M.pid or "")
+  -- 比的是**本进程** pid：早先写的是 M.pid（语音循环的 pid），重启后它要么是 nil
+  -- 要么是上一代的值，等于这道自我保护一直是空转。
+  local me = tostring(self_pid())
   for d in ph:lines() do
     local pid = d:match("(%d+)$")
     local fh = pid and io.open(d .. "/cmdline", "rb")
@@ -453,10 +501,14 @@ function M.start()
   local ok, err = M.available()
   if not ok then return false, err end
   local c = M.cfg()
-  local dir = string.format("/tmp/lite-voice-%d", os.time())
-  os.execute("mkdir -p " .. dir)
+  -- 目录名带本进程 pid：只用时间戳时，同一秒内开第二次（或两个 lite 实例）会共用一个
+  -- 目录，前一个循环的 stop 文件 / inbox 偏移直接串到新循环上。
+  local dir = string.format("/tmp/lite-voice-%d-%d", self_pid(), os.time())
+  os.execute("mkdir -p " .. shq(dir))
+  sweep_dirs(dir)
   M.dir = dir
   M.offset = 0
+  M.last_check, M.exit_detail = nil, nil
   local asr = asr_cmd(c)
   local sp = dir .. "/loop.sh"
   local f = assert(io.open(sp, "w"))
@@ -464,8 +516,8 @@ function M.start()
   f:close()
   os.remove(dir .. "/stop")
   local cmd = string.format(
-    "setsid bash %q < /dev/null > %q 2>&1 & echo $! > %q",
-    sp, dir .. "/out.log", dir .. "/pid")
+    "setsid bash %s < /dev/null > %s 2>&1 & echo $! > %s",
+    shq(sp), shq(dir .. "/out.log"), shq(dir .. "/pid"))
   os.execute(cmd)
   local pf = io.open(dir .. "/pid", "r")
   M.pid = pf and tonumber((pf:read("*l") or ""):match("%d+")) or nil
@@ -490,23 +542,71 @@ function M.start()
   return false, "语音采集启动后立即退出（多半是麦克风被别的进程独占）\n" .. detail
 end
 
+-- 死因：只在这一刻读一次盘（每拍都读太贵）。取每份日志的最后一行——ffmpeg 的
+-- "Device or resource busy" 就在尾部，取开头只会拿到一句无害的启动横幅。
+local function death_reason(dir)
+  local why
+  for _, n in ipairs({ "ff.log", "err.log", "out.log" }) do
+    local fh = io.open(dir .. "/" .. n, "r")
+    if fh then
+      local s = fh:read("*a") or ""
+      fh:close()
+      local last
+      for line in s:gmatch("[^\n]+") do
+        if line:match("%S") then last = line end
+      end
+      if last then why = n .. ": " .. last end
+    end
+  end
+  why = (why or "无日志"):gsub("%s+$", "")
+  if #why > 200 then why = "…" .. why:sub(-200) end
+  return why
+end
+
+-- 采集循环自己退了（麦克风被拔 / 被别的程序抢走 / ffmpeg 崩了）：状态必须跟着退。
+-- 早先只有 M.start 里探一次活，跑起来之后再死就没人发现——UI 一直亮着「在听」，
+-- 用户对着空气说话，日志也不响（on_stop 只有在 stop() 里才触发）。poll 是每拍都走
+-- 的那条路，探活放这儿才盖得住；kill -0 要 fork，所以按 CHECK_SEC 节流。
+local CHECK_SEC = 2
+local function check_dead(force)
+  if not M.handle or not M.pid then return false end
+  local now = os.time()
+  if not force and M.last_check and now - M.last_check < CHECK_SEC then return false end
+  M.last_check = now
+  if alive(M.pid) then return false end
+  local dir = M.dir
+  M.handle, M.pid = nil, nil
+  M.exit_detail = dir and death_reason(dir) or "采集进程已退出"
+  if M.on_stop then pcall(M.on_stop, M.exit_detail) end
+  return true
+end
+
 function M.running()
   if not M.handle then return false end
   -- 进程已死就清掉状态并通知 UI 同步，避免残留"已开启"假象
-  if M.pid and not alive(M.pid) then
-    M.handle, M.pid = nil, nil
-    if M.on_stop then pcall(M.on_stop) end
-    return false
-  end
+  if check_dead(true) then return false end
   return true
+end
+
+-- 收掉循环：setsid 让它自成进程组，所以按**组** TERM，ffmpeg / asr 这些子进程
+-- 一起走；只 kill bash 会留下还握着麦克风的 ffmpeg（下次开语音就 Device busy）。
+local function kill_loop(pid)
+  if not pid then return end
+  os.execute("kill -TERM -" .. pid .. " 2>/dev/null")
+  for _ = 1, 10 do
+    if not alive(pid) then return end
+    os.execute("sleep 0.1")
+  end
+  os.execute("kill -KILL -" .. pid .. " 2>/dev/null")
 end
 
 function M.stop()
   if not M.dir then M.handle = nil return true end
   local f = io.open(M.dir .. "/stop", "w")
   if f then f:write("1") f:close() end
-  if M.pid then os.execute("kill " .. M.pid .. " 2>/dev/null") end
+  kill_loop(M.pid)
   M.handle, M.pid = nil, nil
+  M.exit_detail = nil            -- 主动关的不算"自己死了"
   -- 外部(插件等)停语音时通知 UI 同步状态,避免 TUI 以为还在听
   if M.on_stop then pcall(M.on_stop) end
   return true
@@ -515,27 +615,21 @@ end
 -- 取新转写行（不清空已读部分）
 function M.poll()
   if not M.dir then return {} end
-  local f = io.open(M.dir .. "/inbox.txt", "r")
-  if not f then return {} end
-  local data = f:read("*a") or ""
-  f:close()
-  data = data:sub((M.offset or 0) + 1)
-  M.offset = (M.offset or 0) + #data
   local out = {}
-  for line in data:gmatch("[^\n]+") do
-    local t = M.clean(line)
-    if t then out[#out + 1] = t end
+  local f = io.open(M.dir .. "/inbox.txt", "r")
+  if f then
+    local data = f:read("*a") or ""
+    f:close()
+    data = data:sub((M.offset or 0) + 1)
+    M.offset = (M.offset or 0) + #data
+    for line in data:gmatch("[^\n]+") do
+      local t = M.clean(line)
+      if t then out[#out + 1] = t end
+    end
   end
+  -- 先取行再判活：进程咽气前写的最后一句也是要执行的，别因为"先判死"把它吞了。
+  check_dead()
   return out
-end
-
-function M.last_error()
-  if not M.dir then return nil end
-  local f = io.open(M.dir .. "/err.log", "r")
-  if not f then return nil end
-  local s = f:read("*a") or ""
-  f:close()
-  return s ~= "" and s or nil
 end
 
 return M

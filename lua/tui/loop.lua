@@ -503,8 +503,16 @@ function M.run(ctx, agent, memory, opts)
         if not voice then voice = require("core.voice") end
         return voice
     end
-    -- 外部(插件,例如 music 播放)停掉语音时同步 TUI 状态
-    vmod().on_stop = function() voice_on = false end
+    -- 外部(插件,例如 music 播放)停掉语音时同步 TUI 状态。reason 只在「循环自己死了」
+    -- 的时候给（麦克风被抢、ffmpeg 崩）：得说出来，否则用户以为还在听，对着空气讲半天。
+    vmod().on_stop = function(reason)
+        local was = voice_on
+        voice_on = false
+        if was and reason and reason ~= "" then
+            transcript:add("info", "语音模式已停：" .. tostring(reason))
+            if draw then draw() end
+        end
+    end
 
     -- 关模式：names = core/modes.lua 规范化后的名字表（nil = 全关）。
     -- 两个入口共用这一段：输入框裸敲 `#退出`，和模型侧的 `modes` 工具（经
@@ -546,7 +554,8 @@ function M.run(ctx, agent, memory, opts)
 
     -- 此刻开着哪些模式。prompt.runtime_block 每轮把它写进上下文（「开着什么 + 拿什么关」），
     -- 否则模型只知道清单里有 modes 工具，不知道现在该不该用——表现是关早了，或者开着一直不管。
-    -- 只读内存开关：wxmode:running() 要起子进程问插件，放每轮请求路径上太贵，留给 close_modes 对账。
+    -- 只读内存开关：wxmode:running() 要读盘 + `kill -0`（fork 子进程），放每轮请求路径上太贵，
+    -- 留给 close_modes / 状态栏对账。
     ctx.settings.mode_states = function()
         local on = {}
         if wxmode.on then on[#on + 1] = "wx" end
@@ -594,10 +603,7 @@ function M.run(ctx, agent, memory, opts)
             composer:clear()
             transcript:add("system", "微信模式启动中（拉起常驻轮询，约 1~3 秒）…")
             if draw then draw() end
-            local ok, msg = wxmode:start({
-                interval = opts.wx_interval,
-                port = opts.port,
-            })
+            local ok, msg = wxmode:start({ interval = opts.wx_interval })
             transcript:add("system", ok
                 and ("微信模式已开启：" .. msg
                     .. "。手机给「文件传输助手」发什么就执行什么（不必 #lite 前缀）；"
@@ -970,11 +976,12 @@ function M.run(ctx, agent, memory, opts)
     -- 微信模式起手：`lite --wx` 直接拉起，或上一个进程开着（状态落在会话里）就接上。
     -- 守护进程在进程外，机器重启/被杀后不会自己回来，所以「开着」要真去验一遍再补拉。
     if opts.wx or wxmode.on then
-        local st = wxmode.on and not opts.wx and wxmode:status() or ""
-        if st:find("运行中", 1, true) then
-            transcript:add("system", "微信模式：守护进程已在跑（" .. WxMode.head(st) .. "）")
+        -- 判活靠 pidfile + `kill -0`（wxmode:running），不找状态文本里的「运行中」：插件换措辞
+        -- 就认不出来，会把还跑着的守护当成没起、同一个状态目录上再起一个。
+        if not opts.wx and wxmode:running() then
+            transcript:add("system", "微信模式：守护进程已在跑")
         else
-            local ok, msg = wxmode:start({ interval = opts.wx_interval, port = opts.port })
+            local ok, msg = wxmode:start({ interval = opts.wx_interval })
             transcript:add("system", ok
                 and ("微信模式已开启：" .. msg
                     .. "。手机给「文件传输助手」发什么就执行什么（不必 #lite 前缀）；#退出 关闭")
@@ -1099,11 +1106,16 @@ function M.run(ctx, agent, memory, opts)
     end
 
     if active_proc then active_proc:cancel() end
-    -- 微信守护进程活在进程外：本进程退出（quit/shutdown/Ctrl+D）不会带走它，
-    -- 轮询会继续跑下去、之后没人收。开着就在这儿收掉，别只关开关。
+    -- 微信守护进程与语音采集循环都活在进程外：本进程退出（quit/shutdown/Ctrl+D）
+    -- 不会带走它们——守护进程会继续轮询、语音循环会继续握着麦克风。开着就在这儿
+    -- 收掉，别只关开关（两个都要收，别只顾微信）。
     if wxmode.on or wxmode:running() then
         pcall(function() wxmode:stop() end)
     end
+    if voice_on and voice and voice.stop then
+        pcall(function() voice.stop() end)
+    end
+    wx_save()   -- 退出时把灯的最终状态落盘，否则下次启动照旧亮着
 end
 
 function M.layout(h, composer)

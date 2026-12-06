@@ -35,7 +35,7 @@
 --   --interval 只决定「真的进了微信之后歇多久」；没进门的那一轮按 --gate-ms（默认 300）
 --   快轮询托盘像素 —— 闪烁只亮一两秒，用一个 10s 的睡眠去等它必然整段错过。
 --   不给 --prefix = 全收：文件传输助手里的新消息一律当指令（微信模式的默认行为）。
--- 兼容旧调用：--port/--host/--no-spawn 还认，但已经是空转（派发不走 serve HTTP 了）。
+-- 旧旗标 --port/--host/--wait/--no-spawn 还认但空转（派发走 call_master，不再碰 serve HTTP）。
 -- 由 helper/wechat_watch.lua 拉起/收掉，别手写 nohup（pidfile/日志在对面的状态目录里）。
 local ROOT = os.getenv("LITE_ROOT") or "."
 package.path = ROOT .. "/lua/?.lua;" .. ROOT .. "/?.lua;" .. package.path
@@ -59,8 +59,16 @@ local function q(s) return "'" .. tostring(s):gsub("'", "'\\''") .. "'" end
 local function sleep(ms) ffi.C.usleep(ms * 1000); pcall(function() xdo:sync() end) end
 
 -- ── 配置 ─────────────────────────────────────────────────────────────
+-- 兜底状态目录：权威实现只有 lua/tui/wxmode.lua:state_dir 一处（插件、TUI、单测都认它）。
+-- 裸跑时 LITE_ROOT 可能没设，require 不到就退回同样的路径形状。
+local function default_state()
+    local ok, WX = pcall(require, "tui.wxmode")
+    if ok and type(WX) == "table" and WX.state_dir then return WX.state_dir() end
+    return (os.getenv("HOME") or "/tmp") .. "/.local/share/lite/wx-watch"
+end
+
 local C = {
-    interval = 10, port = 8765, host = "127.0.0.1",
+    interval = 10,
     -- 触发前缀；默认全收（微信模式的语义 = 手机发什么就跑什么）。要收窄就 "--prefix #lite"，
     -- 语义钉在 wx_watch.lua 的 M.PREFIX/has_trigger（单测也在那边）。
     prefix = "", chat = "文件传输助手", tag = "lite:",
@@ -83,9 +91,10 @@ local C = {
     -- 73% 时间轴，消息到了 1~2s 内就进来。以前的 10s 一轮让闪烁整段漏掉，只能靠 force 强检。
     gate_ms = Watch.GATE.poll_ms,
     cwd = os.getenv("LITE_CWD") or os.getenv("PWD") or ".",
-    state = os.getenv("LITE_WX_STATE") or
-        ((os.getenv("XDG_DATA_HOME") or (os.getenv("HOME") or "/tmp") .. "/.local/share")
-            .. "/lite/wx-watch"),
+    -- 状态目录由插件用 --state 传进来；这里只是裸跑（没插件拉起）时的兜底，规则跟
+    -- lua/tui/wxmode.lua:state_dir 走，别在本文件再抄一遍（抄出来的那份 `LITE_WX_STATE=""`
+    -- 会算出状态目录 ""，和插件认的不是同一个 daemon.pid）。
+    state = default_state(),
 }
 do
     local i = 1
@@ -93,9 +102,8 @@ do
         local a, v = arg[i], arg[i + 1]
         if a == "--interval" then C.interval = tonumber(v); i = i + 2
         elseif a == "--gate-ms" then C.gate_ms = tonumber(v); i = i + 2
-        elseif a == "--port" then C.port = tonumber(v); i = i + 2   -- 空转，留着不炸旧调用
-        elseif a == "--host" then C.host = v; i = i + 2            -- 同上
-        elseif a == "--wait" then i = i + 2                       -- 空转：不再等主进程干完活
+        elseif a == "--port" or a == "--host" or a == "--wait" then
+            i = i + 2   -- 旧参数：派发不走 serve HTTP 了，留着只为不炸别人的老脚本
         elseif a == "--settle" then C.settle_min = tonumber(v); i = i + 2
         elseif a == "--force-every" then C.force_every = tonumber(v); i = i + 2
         elseif a == "--prefix" then C.prefix = v; i = i + 2
@@ -107,7 +115,7 @@ do
         elseif a == "--state" then C.state = v; i = i + 2
         elseif a == "--once" then C.once = true; i = i + 1
         elseif a == "--dry-run" then C.dry = true; i = i + 1
-        elseif a == "--no-spawn" then i = i + 1                   -- 空转（不再拉 serve）
+        elseif a == "--no-spawn" then i = i + 1                   -- 旧参数：不再拉 serve，空转
         elseif a == "--no-raise" then C.raise = false; i = i + 1
         elseif a == "--no-hide" then C.hide = false; i = i + 1
         elseif a == "--dump" then C.dump = true; C.once = true; C.dry = true; i = i + 1
@@ -156,6 +164,18 @@ local function wechat_lib()
     local ok, mod = pcall(loadfile(LIBDIR .. "/../wechat.lua"))
     wechat = ok and type(mod) == "table" and mod or false
     return wechat
+end
+
+-- 插件报错的形态是**返回字符串** "error: …"（helper/wechat.lua:834 `return "error: " .. err`），
+-- 不是抛异常。所以 `pcall(wx.run, …)` 单独用只兜得住真崩溃，失败会当场被当成成功：
+-- open_chat 会置 chat_ready=true 然后整轮读 0 条气泡，fix_geom 会说几何救回来了但其实没动。
+-- 判「成功」必须同时看 pcall 和返回串。
+local function wx_action(wx, args)
+    local ok, res = pcall(wx.run, args)
+    res = tostring(res)
+    if not ok then return false, res end
+    if res:match("^error:") or res:match("^error%s") then return false, res end
+    return true, res
 end
 
 local function win_refresh()
@@ -312,10 +332,10 @@ local function open_chat()
     local wx = wechat_lib()
     if not wx then return false, "找不到 helper/wechat.lua，无法切会话" end
     take_focus()        -- open 要往搜索框打字，这一步必须真焦点（收尾 hide_idle 还回去）
-    local ok, err = pcall(wx.run, { action = "open", name = C.chat, background = false })
+    local ok, err = wx_action(wx, { action = "open", name = C.chat, background = false })
     if not ok and C.chat_alias and C.chat_alias ~= C.chat then
         log("切「%s」失败（%s），改用英文名「%s」再试", C.chat, tostring(err), C.chat_alias)
-        ok, err = pcall(wx.run, { action = "open", name = C.chat_alias, background = false })
+        ok, err = wx_action(wx, { action = "open", name = C.chat_alias, background = false })
     end
     if not ok then return false, "切「" .. C.chat .. "」失败：" .. tostring(err) end
     chat_ready = true
@@ -567,8 +587,9 @@ local function fix_geom()
     local wx = wechat_lib()
     if not wx then return false, "找不到 helper/wechat.lua，几何救不回来" end
     take_focus()
-    if not pcall(wx.run, { action = "open", name = C.chat, background = false }) and C.chat_alias then
-        pcall(wx.run, { action = "open", name = C.chat_alias, background = false })
+    local ok = wx_action(wx, { action = "open", name = C.chat, background = false })
+    if not ok and C.chat_alias then
+        wx_action(wx, { action = "open", name = C.chat_alias, background = false })
     end
     sleep(600)
     return geom_ok()
