@@ -215,7 +215,7 @@ system/schema 固定成本、解除 sticky 前沿，逐档减半直到这条请�
 | `LITE_TOOL_RESULT_CHARS` | 8192 | tool 结果入库截断 |
 | `LITE_INSTRUCTIONS_FILE` | 自动探测 | 显式指定指令文件；`/dev/null` 禁用。不设时从 cwd 逐级向上找 `AGENTS.md`/`CLAUDE.md`/`.lite/instructions.md` |
 | `LITE_INSTRUCTIONS_FALLBACK` | 1 | 项目层找不到时兜底 `$LITE_ROOT/AGENTS.md`；`0` 关闭（临时目录/回归测试省前缀 token） |
-| `LITE_INSTRUCTIONS_CHARS` | 16000 | 指令文件截断 |
+| `LITE_INSTRUCTIONS_CHARS` | 20000 | 指令文件截断 |
 | `LITE_READ_DIRS` | `$TMPDIR:/tmp:/var/tmp` | 额外允许只读图片的目录 |
 | `LITE_JSON` | — | `1` 等价 `--json` |
 | `LITE_APPROVAL` | auto | `auto` / `ask` / `deny` |

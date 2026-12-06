@@ -8,7 +8,7 @@ if not ok_prof then prof = nil end
 -- 注意：时钟/轮次预算这类每轮都变的内容不能进 system（会让 prefix cache 每轮失效），
 -- 走 M.runtime_block 追加到本轮末尾。
 local ORDER = { "preamble", "tools", "capabilities", "native", "rules", "memory", "project_context", "cwd" }
-local DEFAULT_PROJECT_CHARS = 16000
+local DEFAULT_PROJECT_CHARS = 20000
 local context_cache = {}
 
 local function read_capped(path, max)
