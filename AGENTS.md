@@ -77,19 +77,28 @@ MUST NOT：`python`/`sed -i` 改仓库文件（用 `edit`/`write`）；Chrome/We
   600 字），工具循环后续请求不再注入（保前缀缓存）。三道门在 `core/memory.lua:context`：空话结构判据
   （`继续`/`ok`/`嗯`）直接 0 条；top 分 < `LITE_RECALL_MIN_SCORE`(0.15) 整块丢；`LITE_RECALL_AUTO_KINDS`
   (默认 `fact,working,user`) **只放提炼层——`turn`/`epoch` 是「当时干了什么」的旧工作记录，不自动注入**。
+  观测看 `lite state --json` 的 `recall` 字段（injected/dropped/skipped/scans）：`state` 是**另一个
+  readonly 进程**，读不到运行中实例的内存，所以主进程每隔 `LITE_RECALL_STAT_SEC`(10s) 把计数器落盘到
+  `/agent/working/recall_stat`；没收这份落盘，那些数恒为 0（别误读成「闸门没拦」）。TUI 状态栏
+  `rc:I/D/S` 要 `LITE_TUI_RECALL_STAT=1` 才显示（每轮刷数字是噪声）。
 - **召回是字面匹配、无向量**：`fact`(1.0) > `working`(0.9) > user 原文(0.8) > `epoch`(0.7) >
   `turn`(0.6)。换个说法可能一条不中，且它失败了你不知道。打分 = 覆盖率×饱和×年龄衰减×层级权重，
   **分不开相关与不相关**（实测噪声 0.345 vs 真命中 0.346）——别调阈值，要收窄查询词和 `kind`。
   auto 的 query = 最近 user 文本前 600 字（`prompt.recall_query`，短句会再拼上一条），所以
   「继续/回答我」拼出的 query 只能匹配到同类空话——要它有用，就在同一句里带上任务词。
+- **查记忆 ≠ 读历史，两个工具别混用**：`recall` 是**关键词打分**（无时序、结果被截断）——回答
+  「哪几条跟我这句话像」；`history` 是**按 msg 的 seq 原序读**（`limit`/`offset` 往前翻/`role`
+  过滤）——回答「之前按什么顺序发生了什么」。要顺序用 `history`，要一句孤立事实用 `recall`。
+  拿 `recall` 回顾进度，捞回来的是无时序碎片，还得自己重排（memory 那份 msg 带 `ts`，
+  jsonl 与请求体不带，别把 `ts` 写回去）。
 - **主动 `recall` 的边界**：只用在「窗口里确实没有、又非查不可」——hard_window 丢掉那段、用户说
   「上次/之前」、动手前核对旧结论。**查询词必须取自当前上下文**（用户原话里的名词、正在改的
   `file:symbol`、卡住的那条报错），它是**查询**不是话题：自拟一个别处的题目去查，捞回来的是全局
   旧账，还得再解释一遍「这跟当前问题无关」——那等于用一次无关召回污染后面几轮注入。**不许拿它
   当翻历史/回顾进度**：一轮翻 5 段旧 transcript 等于把已解决的问题重新塞回上下文，当前任务会被
   顶换。查回来先自问「这条服务当前哪句话」，答不上就别贴进回答。显式 recall 不走 auto 三道门
-  （不判空话、无分地板、含 `turn`/`epoch`），`transcript=true` 额外捞 `msg/` 原文（900 字/条、
-  总 4000 字、≤5 条）。
+  （不判空话、无分地板、含 `turn`/`epoch`）；`msg/` 原文**默认不捞**，`transcript=true` 才顺带
+  900 字/条、总 4000 字、≤5 条——真要原文/要顺序，用 `history`，别用 recall 的 transcript 兜。
 - **`remember` 判据**：跨会话仍成立 + 重踩成本 > 记录成本。存坑，不存行号。
 - **单写者**：抢不到 `mem.lock` 报「被 pid N 占着」并以**退出码 3** 拒绝启动；明知不落盘就 `--readonly`
   （`LITE_ALLOW_READONLY=1`，状态栏 `RO!`），只读实例不持 fd。

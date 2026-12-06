@@ -210,6 +210,8 @@ system/schema 固定成本、解除 sticky 前沿，逐档减半直到这条请�
 | `LITE_TUI_MEM_VERBOSE` | — | `1` = 上面那行再展开成 key + 正文摘要（要配合 `LITE_TUI_MEM_NOTICE`） |
 | `LITE_MEMORY_MB` | 100 | `mem.bin` 容量 |
 | `LITE_MEMORY_FLUSH` | 30 | 落盘间隔（秒） |
+| `LITE_RECALL_STAT_SEC` | 10 | 召回计数器落盘节流（秒）；`lite state --json` 的 `recall` 字段读的就是这份 `/agent/working/recall_stat` |
+| `LITE_TUI_RECALL_STAT` | — | `1` = 状态栏显示 `rc:注入/丢弃/跳过`（默认不显示，每轮变的数字是噪声） |
 | `LITE_MEMORY_DIR` | — | 覆盖 `mem.bin` 所在目录 |
 | `LITE_SESSION_RAW_KEEP` | 200 | 保留的最近非 user 原文条数 |
 | `LITE_TOOL_RESULT_CHARS` | 8192 | tool 结果入库截断 |

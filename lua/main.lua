@@ -576,6 +576,10 @@ elseif cmd == "state" or cmd == "--state" or cmd == "sessions" or cmd == "--sess
         -- 实例正占着 mem.lock（那意味着本进程的写全被丢掉）。
         out.memory_lock = memory:status()
         out.wake = memory:get("/agent/working", "wake")
+        -- 召回闸门口径：injected/dropped/skipped 三者的比例是「自动注入该不该收窄」
+        -- 唯一的证据。本进程是 readonly 的另一个进程，读不到运行中实例的内存，
+        -- 所以看主进程落在 /agent/working/recall_stat 的那份（带 pid/ts）。
+        out.recall = memory:get("/agent/working", "recall_stat")
         -- 缓存账本：命中率抖动要能归因。fold（摘要压缩）与 hard_window（丢弃兜底）
         -- / window（/compact N 手动滑窗）成因完全不同，分开摆出来才看得出该调哪个。
         local usage = sid and memory:load_usage(sid) or nil
@@ -626,6 +630,17 @@ elseif cmd == "state" or cmd == "--state" or cmd == "sessions" or cmd == "--sess
                 print("memory lock  free (no writable instance holds it)")
             else
                 print("memory lock  unknown")
+            end
+            local rc = out.recall
+            if type(rc) == "table" then
+                -- injected/dropped/skipped 的比值就是「自动注入该不该收窄」的证据：
+                -- skipped 高 = 空话/低分闸门在拦；dropped 高 = 候选里一堆噪声。
+                print(string.format(
+                    "recall calls=%d injected=%d dropped=%d skipped=%d  pid=%s  %s",
+                    tonumber(rc.calls) or 0, tonumber(rc.injected) or 0,
+                    tonumber(rc.dropped) or 0, tonumber(rc.skipped) or 0,
+                    tostring(rc.pid or "-"),
+                    rc.ts and os.date("%Y-%m-%d %H:%M:%S", rc.ts) or "-"))
             end
             local u = out.usage
             if u then

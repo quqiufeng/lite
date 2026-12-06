@@ -1298,6 +1298,7 @@ function M:recall(query, limit, opts)
     -- 放在扫描之前：先判查询值不值得扫，判不过一趟都不跑。
     if opts.auto and is_vague_query(query, terms) then
         st.skipped = (st.skipped or 0) + 1
+        self:flush_recall_stat()
         return {}
     end
     local session_prefix = "/agent/session/"
@@ -1628,6 +1629,7 @@ function M:recall(query, limit, opts)
         if not floor then floor = 0.15 end
         if #out == 0 or out[1].score < floor then
             st.skipped = (st.skipped or 0) + 1
+            self:flush_recall_stat()
             return {}
         end
     end
@@ -1669,6 +1671,7 @@ function M:recall(query, limit, opts)
     end
     st.injected = st.injected + #keep
     st.dropped = st.dropped + math.max(0, #out - #keep)
+    self:flush_recall_stat()
     if p_t0 then
         prof.record("memory.recall", prof.now_ms() - p_t0, true, #keep)
         prof.hist("memory.recall_items", #keep)
@@ -1690,6 +1693,32 @@ end
 
 function M:search(query, opts)
     return self:recall(query, (opts and opts.limit) or 6)
+end
+
+-- 召回计数器只在进程内（`self.stat`），而 `lite state` 起的是**另一个** readonly
+-- 进程，读不到运行中那份内存 → 以前 `state --json` 里的 recall_* 恒为 0，
+-- 「闸门到底在干活还是在放水」根本无从判断。所以把累计值落到
+-- `/agent/working/recall_stat`（working 层不注入 prompt，纯运行态）。
+--
+-- 节流写盘：recall 在工具循环里会被叫好几次，每次都 put 会把 prof 统计冲成
+-- 一堆 memory.put。默认 10s 一次（`LITE_RECALL_STAT_SEC` 可调），写的是**全量
+-- 累计值**不是增量，所以丢掉的那 10 秒下次覆盖回去，不会算漏。
+-- 带 pid/started：读的人要能判断「盘上这份是不是当前活着的那个实例写的」。
+function M:flush_recall_stat(force)
+    local st = self.stat
+    if not st or self.readonly then return false end
+    local now = os.time()
+    local sec = tonumber(os.getenv("LITE_RECALL_STAT_SEC") or "") or 10
+    if not force and self._stat_ts and (now - self._stat_ts) < sec then return false end
+    self._stat_ts = now
+    self._stat_started = self._stat_started or now
+    local ok, pid = pcall(function() return ffi.C.getpid() end)
+    return self:put("/agent/working", "recall_stat", {
+        calls = st.calls or 0, candidates = st.candidates or 0,
+        scans = st.scans or 0, injected = st.injected or 0,
+        dropped = st.dropped or 0, skipped = st.skipped or 0,
+        ts = now, pid = ok and pid or nil, started = self._stat_started,
+    }, TTL.long)
 end
 
 function M:stats()

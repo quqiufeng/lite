@@ -1896,6 +1896,31 @@ do
         check(#mem:list_sessions("/other", 5) == 0, "memory list sessions cwd")
         local st = mem:stats()
         check(st.count and st.count >= 2, "memory stats")
+
+        -- 召回计数落盘：`lite state` 是另一个 readonly 进程，读不到运行中实例
+        -- 的内存，只能看 /agent/working/recall_stat 这份快照——它没写，观测量就是 0。
+        mem:flush_recall_stat(true)
+        local rs = mem:get("/agent/working", "recall_stat")
+        check(type(rs) == "table" and (tonumber(rs.calls) or 0) > 0,
+            "recall stat: flushed to working")
+        check(rs.calls == st.recall_calls and rs.injected == st.recall_injected
+            and rs.dropped == st.recall_dropped and rs.skipped == st.recall_skipped,
+            "recall stat: matches in-process counters")
+        check((tonumber(rs.pid) or 0) > 0 and (tonumber(rs.ts) or 0) > 0,
+            "recall stat: carries pid/ts")
+        -- readonly 抢不到锁时一次都不能写：否则「谁在写」这件事就说不清了。
+        local ro = Memory.new({ dir = dir, max_mb = 32, readonly = true })
+        check(ro ~= nil, "recall stat: readonly open")
+        if ro then
+            local before = ro:get("/agent/working", "recall_stat")
+            ro.stat = { calls = 99, injected = 99 }
+            check(ro:flush_recall_stat(true) == false, "recall stat: readonly never writes")
+            local after = ro:get("/agent/working", "recall_stat")
+            check(type(after) == "table"
+                and (tonumber(after.injected) or 0) == (tonumber(before.injected) or 0),
+                "recall stat: readonly leaves disk copy intact")
+            ro:close()
+        end
         mem:close()
 
         local mem2 = Memory.new({ dir = dir, max_mb = 32 })
@@ -1957,6 +1982,35 @@ do
         check(rr:find("remembered", 1, true) ~= nil, "tools remember")
         local rc = t:execute("recall", { query = "asyncio" })
         check(rc:find("asyncio", 1, true) ~= nil, "tools recall")
+
+        -- history ≠ recall：recall 按关键词打分（无时序），history 必须按 seq 原序。
+        -- 用「倒序关键词」故意的内容：如果实现退化成关键词召回，顺序立刻乱。
+        mem3:ensure_session("hist1")
+        for i = 1, 6 do
+            mem3:put("/agent/session", string.format("hist1/msg/%08d", i), {
+                role = (i % 2 == 1) and "user" or "assistant",
+                content = "第" .. i .. "条",
+                ts = 1700000000 + i * 60,
+            }, 0)
+        end
+        mem3:put("/agent/session", "hist1/meta",
+            { id = "hist1", messages = 6, turns = 0 }, 0)
+
+        local rh = t:execute("history", { session_id = "hist1", limit = 3 })
+        local q4, q6 = rh:find("第4条", 1, true), rh:find("第6条", 1, true)
+        check(q4 and q6 and q4 < q6, "tools history: 按 seq 正序，给最近 3 条")
+        check(rh:find("第3条", 1, true) == nil, "tools history: limit 之外的不返回")
+        check(rh:find("#4", 1, true) and rh:find("#6", 1, true), "tools history: 带 seq")
+        check(rh:find("%d%d%-%d%d %d%d:%d%d") ~= nil, "tools history: 带 ts")
+        local ro = t:execute("history", { session_id = "hist1", limit = 2, offset = 4 })
+        local p1, p2 = ro:find("第1条", 1, true), ro:find("第2条", 1, true)
+        check(p1 and p2 and p1 < p2 and not ro:find("第6条", 1, true),
+            "tools history: offset 往前翻")
+        local ru = t:execute("history", { session_id = "hist1", limit = 2, role = "assistant" })
+        check(ru:find("第4条", 1, true) and ru:find("第6条", 1, true)
+            and not ru:find("第5条", 1, true), "tools history: role 过滤")
+        local rn = t:execute("history", { session_id = "nope-none" })
+        check(rn:find("no history", 1, true) ~= nil, "tools history: 空会话不报错")
         mem3:close()
     end
 

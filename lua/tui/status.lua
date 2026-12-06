@@ -67,13 +67,22 @@ function M.render(screen, y, w, ctx, info)
         end
     end
     local queued = (info.queue or 0) > 0 and string.format(" queue:%d", info.queue) or ""
+    -- 召回闸门账：注入/丢弃/跳过三数一起看，才知道「闸门在干活」还是「形同虚设」。
+    -- 默认不显示——每轮都变的数字就是噪声（同 hit:N 的下场），要看得显式开。
+    local recall = ""
+    local rc = info.recall
+    if os.getenv("LITE_TUI_RECALL_STAT") == "1" and type(rc) == "table"
+        and (tonumber(rc.recall_calls) or 0) > 0 then
+        recall = string.format(" rc:%d/%d/%d", rc.recall_injected or 0,
+            rc.recall_dropped or 0, rc.recall_skipped or 0)
+    end
     -- 微信模式：常驻轮询开着就常亮 WX，别让人猜「手机发的那句到底有没有人接」。
     local wx = info.wx and " WX" or ""
     local watch = ""
     if type(info.watchdog) == "number" then
         watch = string.format(" watch:%ds", info.watchdog)
     end
-    local right = mem .. cache .. ctxpct .. todo .. queued .. wx .. watch .. " · " .. status .. " "
+    local right = mem .. cache .. ctxpct .. todo .. queued .. recall .. wx .. watch .. " · " .. status .. " "
     local lw, rw = utf8.width_str(left), utf8.width_str(right)
     if lw + rw + 1 > w then
         local keep = math.max(1, w - rw - 2)

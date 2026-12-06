@@ -121,6 +121,7 @@ function M.run(ctx, agent, memory, opts)
     local draw
     local spinner_i = 0
     local mem_count = 0
+    local recall_stat
     local last_stats = -1
     -- 监工模式：定时替你发「继续」（见 lua/tui/watchdog.lua）。
     local watchdog = Watchdog.new()
@@ -940,6 +941,9 @@ function M.run(ctx, agent, memory, opts)
             Status.render(screen, h, w, ctx, {
                 busy = busy,
                 mem = mem_count,
+                -- 召回闸门计数：默认不显示（每轮刷数字只是噪声），
+                -- LITE_TUI_RECALL_STAT=1 才占位，见 status.lua。
+                recall = recall_stat,
                 -- 记忆降级只读时状态栏必须显眼：否则整轮对话都不落盘，
                 -- 用户还以为在正常记。快照那种"故意只读"不算，别造假警报。
                 readonly = memory and memory.readonly and not memory.snapshot_only or false,
@@ -1098,7 +1102,10 @@ function M.run(ctx, agent, memory, opts)
         local now = os.time()
         if now ~= last_stats then
             last_stats = now
-            mem_count = memory and memory:stats().count or 0
+            -- 一次 stats() 拿全：第二次调用会再走一遍 cache.count。
+            local ms = memory and memory:stats() or nil
+            mem_count = ms and ms.count or 0
+            recall_stat = ms
         end
         if busy then spinner_i = (spinner_i + 1) % #SPINNER end
 
