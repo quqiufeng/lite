@@ -24,10 +24,15 @@ M.STALL = tonumber(os.getenv("LITE_MONITOR_STALL") or "") or 3
 
 -- 三态标记：模型必须在末行写其中一个，外层只认这三个字面量。
 -- 写成「#监控…」是为了和普通正文区分开：模型偶尔会在解释里提到「结束」，
--- 但不会平白无故打出这个带井号的标记。
+-- 但不会平白无故打出这个带井号的标记。**认哪一行见 M.judge**：只读最后一行非空文本。
 M.DONE = "#监控结束"
 M.GIVEUP = "#监控放弃"
 M.CONTINUE = "#监控继续"
+
+-- 判据表：顺序即「行首规范化写法」的优先级（三者互不为前缀，实际不会撞）。
+M.MARKS = {
+    { "done", M.DONE }, { "giveup", M.GIVEUP }, { "continue", M.CONTINUE },
+}
 
 local ModeCmd = require("tui.modecmd")
 
@@ -44,38 +49,92 @@ local function fingerprint(s)
     return s
 end
 
--- 从模型输出里取「末行标记 + 结论」。标记可能带冒号，也可能只有一行标记。
-local function take_marker(text, marker)
-    local i = (text or ""):find(marker, 1, true)
-    if not i then return nil end
-    local rest = text:sub(i + #marker)
-    local line = rest:match("^[^\n]*") or ""
-    line = trim(line:gsub("^[：:%s]+", ""))
-    return line
+-- 去 Markdown 包装（`**#监控结束**`、`` `#监控继续` ``、`- #监控结束`、`：结论`）。
+-- 两个坑（watchdog.lua:strip_md 踩过，这里照抄结论）：
+--   1 模型不总是裸写标记，会包一层强调符号或写成列表项；
+--   2 Lua 字符类**按字节**，`[:：]` 会把 3 字节的全角冒号削成半个字（实测吐 \239\188）。
+-- 所以 ASCII 装饰用字符类削，全角冒号只能按整串字面量比。
+local ASCII_TAIL = "^[%s%*_`>%-]+"
+local COLON_FW = "\239\188\154"
+
+local function strip_md(s)
+    local t = s:gsub(ASCII_TAIL, "")
+    if t:sub(1, 1) == ":" then t = t:sub(2) end
+    if t:sub(1, 3) == COLON_FW then t = t:sub(4) end
+    return (t:gsub(ASCII_TAIL, ""))
+end
+
+-- 最后一行**有内容**的文本（纯空白的尾行不算）。
+local function last_line(text)
+    local last
+    for line in ((text or "") .. "\n"):gmatch("([^\n]*)\n") do
+        if line:match("%S") then last = line end
+    end
+    return last
+end
+
+-- sub 在 s 里最后一次出现的位置（纯字面量，不解释模式）。
+local function find_last(s, sub)
+    local pos, init = nil, 1
+    while true do
+        local i = s:find(sub, init, true)
+        if not i then return pos end
+        pos, init = i, i + 1
+    end
 end
 
 -- 命令解析：`#监控 <指令> [--every 秒] [--rounds N]`；`#退出监控` 关。
 -- 返回 { on = true, text = …, sec = …, rounds = … } / "on"（只给了 #监控，缺指令）
 --    / "off" / nil（不是监控命令）。
+-- 两个头等价：中文 `#监控`（用户敲的）和 `#monitor`（模型/脚本里常写的英文名，同 watchdog）。
 function M.command(s)
     if type(s) ~= "string" then return nil end
     s = trim(s)
     if ModeCmd.is(s, { "监控" }) then return "off" end
-    local head = "#监控"
-    if s:sub(1, #head) ~= head then
-        if s == "#monitor" then return "on" end
-        return nil
+    local body
+    for _, head in ipairs({ "#监控", "#monitor" }) do
+        if s:sub(1, #head) == head then body = s:sub(#head + 1); break end
     end
-    local body = s:sub(#head + 1)
+    if body == nil then return nil end
     local sec, rounds
-    body = body:gsub("%-%-every%s+(%d+)", function(v) sec = tonumber(v); return " " end)
-    body = body:gsub("%-%-rounds%s+(%d+)", function(v) rounds = tonumber(v); return " " end)
+    -- `--every 120` 与 `--every=120` 都认：两种写法模型都用。
+    body = body:gsub("%-%-every%s*=?%s*(%d+)", function(v) sec = tonumber(v); return " " end)
+    body = body:gsub("%-%-rounds%s*=?%s*(%d+)", function(v) rounds = tonumber(v); return " " end)
     body = trim(body)
     if body == "" then return "on" end
+    if body == "off" or body == "关" or body == "关闭" then return "off" end
     -- 「#监控模式」不是监控命令：带「模式」的开关名留给别的模式用（监工/微信/语音），
     -- 这里吞掉会让人以为 #监控模式 能开监控，实际开的是「盯『模式』这两个字」。
     if body == "模式" then return nil end
     return { on = true, text = body, sec = sec, rounds = rounds }
+end
+
+-- 末行标记 → (kind, 结论)。kind = "done"/"giveup"/"continue"；没有标记返回 nil。
+--
+-- **判据只读最后一行非空文本**：契约就是「末行只写三者之一」，判据必须跟着这句话走。
+-- 早先这里是全文 find，于是模型在正文里复述一遍格式（「我末行会写 #监控结束：…」）就被
+-- 当成答复——而方向恰好是最坏的那种：提前收工。改成末行之后，正文提到标记不再算数；
+-- 末行把标记写在句尾（「都清理完了 #监控结束」）仍然认，因为那句在末行。
+--
+-- 同一末行里有多个标记：行首那个优先（规范写法），否则取最靠后的一个。
+-- 不按 done > giveup > continue 的优先级猜——把「继续」读成「结束」比多问一轮贵得多。
+function M.judge(text)
+    if type(text) ~= "string" then return nil end
+    local line = last_line(text)
+    if not line then return nil end
+    line = strip_md(line)
+    for _, pair in ipairs(M.MARKS) do
+        if line:sub(1, #pair[2]) == pair[2] then
+            return pair[1], strip_md(line:sub(#pair[2] + 1))
+        end
+    end
+    local kind, pos, mk
+    for _, pair in ipairs(M.MARKS) do
+        local hit = find_last(line, pair[2])
+        if hit and (not pos or hit > pos) then kind, pos, mk = pair[1], hit, pair[2] end
+    end
+    if not kind then return nil end
+    return kind, strip_md(line:sub(pos + #mk))
 end
 
 function M.new(sec, max_rounds)
@@ -196,11 +255,8 @@ function M.new(sec, max_rounds)
     -- 唯一例外是轮次/时限两道硬闸——没答不能无限问下去。
     function self:result(text, now)
         now = now or os.time()
-        local t = text or ""
-        local done = take_marker(t, M.DONE)
-        local giveup = take_marker(t, M.GIVEUP)
-        local cont = take_marker(t, M.CONTINUE)
-        if done == nil and giveup == nil and cont == nil then
+        local kind, verdict = M.judge(text)
+        if kind == nil then
             self.noanswer = (self.noanswer or 0) + 1
             if self.on and self.rounds >= self.max_rounds then
                 self:stop("limit", now); return "limit"
@@ -211,7 +267,7 @@ function M.new(sec, max_rounds)
             return "noanswer"
         end
         self.noanswer = 0
-        local verdict = trim(done or cont or giveup or "")
+        verdict = trim(verdict or "")
         if verdict ~= "" then
             local fp = fingerprint(verdict)
             -- stall 记的是「当前这个结论连续出现过几轮」（含本轮）。
@@ -224,8 +280,8 @@ function M.new(sec, max_rounds)
             end
             self.last, self.last_fp, self.last_ts = verdict, fp, now
         end
-        if done ~= nil then self:stop("done", now); return "done" end
-        if giveup ~= nil then self:stop("giveup", now); return "giveup" end
+        if kind == "done" then self:stop("done", now); return "done" end
+        if kind == "giveup" then self:stop("giveup", now); return "giveup" end
         if self.on and self.stall >= self.stall_sec then
             self:stop("stall", now); return "stall"
         end

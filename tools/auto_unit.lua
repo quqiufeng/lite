@@ -5657,6 +5657,36 @@ do
     check(Mon.command("#监控模式") == nil, "monitor does not squat watchdog-style 模式 name")
     check(Mon.command("帮我加个 #监控 字样") == nil, "monitor command mid-text ignored")
     check(Mon.command(nil) == nil and Mon.command(42) == nil, "monitor command non-string")
+    -- 英文头 #monitor 与 #监控 等价（watchdog 也认 #watchdog），另收 #monitor off。
+    local ce = Mon.command("#monitor 磁盘满了吗 --every=120 --rounds=4")
+    check(type(ce) == "table" and ce.text == "磁盘满了吗" and ce.sec == 120 and ce.rounds == 4,
+        "monitor #monitor head parses flags with =")
+    check(Mon.command("#monitor") == "on", "monitor #monitor bare asks for usage")
+    check(Mon.command("#monitor off") == "off", "monitor #monitor off closes")
+    check(Mon.command("#监控 编译过了吗 --every 30").sec == 30, "monitor --every without = still works")
+
+    -- 末行判据：契约是「末行只写三者之一」，判据就只能读末行——
+    -- 正文里复述一遍格式（模型常干）不许当成答复，否则方向是最坏的「提前收工」。
+    local k, v = Mon.judge("查完了。\n" .. Mon.DONE .. "：磁盘已降到 40%")
+    check(k == "done" and v == "磁盘已降到 40%", "monitor judge reads last line + verdict")
+    check(select(1, Mon.judge("我末行会写 " .. Mon.DONE .. "：结论\n" .. Mon.CONTINUE .. "：还在涨"))
+        == "continue", "monitor judge ignores marker mentioned in body")
+    check(Mon.judge("正文提到 " .. Mon.DONE .. " 这种标记\n结论：还在涨") == nil,
+        "monitor judge needs the marker on the last line")
+    check(select(1, Mon.judge("**" .. Mon.DONE .. "**：绿了")) == "done"
+        and select(2, Mon.judge("**" .. Mon.DONE .. "**：绿了")) == "绿了",
+        "monitor judge tolerates markdown wrap")
+    check(select(1, Mon.judge("- " .. Mon.CONTINUE .. "：还在涨")) == "continue",
+        "monitor judge tolerates list bullet")
+    -- 句尾写法仍认（那句在末行），同一末行多个标记取最靠后的那个。
+    check(select(1, Mon.judge("都清理完了 " .. Mon.DONE)) == "done",
+        "monitor judge accepts marker at end of last line")
+    check(select(1, Mon.judge("先继续 " .. Mon.CONTINUE .. " 再说 " .. Mon.DONE)) == "done",
+        "monitor judge takes the rightmost marker on a shared line")
+    check(Mon.judge(nil) == nil and Mon.judge("") == nil and Mon.judge("   \n \t\n") == nil,
+        "monitor judge empty stays nil")
+    check(Mon.judge(Mon.DONE) == "done" and select(2, Mon.judge(Mon.DONE)) == "",
+        "monitor judge bare marker gives empty verdict")
 
     -- 硬件周期：不到点不发，忙/在打字就滑窗后推（绝不打断）。
     check(not M.on and M:tick(0, true) == nil, "monitor inert before start")
@@ -5759,6 +5789,15 @@ do
     local C = Mon.new(60, 1):start("x", {}, 0)
     C:tick(60, true)
     check(C:result("嗯，在弄", 70) == "limit" and not C.on, "monitor noanswer still hits round cap")
+
+    -- 回归：正文复述一遍标记格式 ≠ 答复。早先是全文 find，这种回复会被判 done 直接收工
+    -- （最坏的方向：活没干完就停，人还不在）。现在只读末行 → continue。
+    local RG = Mon.new(60, 6):start("磁盘满了吗", {}, 0)
+    RG:tick(60, true)
+    check(RG:result("我先说清楚：末行我会写 " .. Mon.DONE .. "：<结论>\n" .. Mon.CONTINUE
+        .. "：刚查过，71% 还在涨", 70) == "continue" and RG.on,
+        "monitor body mention of the marker does not stop it")
+    check(RG.last == "刚查过，71% 还在涨", "monitor keeps the last-line verdict only")
 
     -- 落盘往返：轮次/结论/剩余时限都接着算，不从头开始（重启不该白烧预算）。
     local S = Mon.new(60, 6):start("盯编译", {}, 0)
