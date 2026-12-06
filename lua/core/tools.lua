@@ -548,10 +548,9 @@ function M:schemas()
             type = "function",
             ["function"] = {
                 name = "recall",
-                description = "Look up ONE specific missing fact. Not for reviewing history or "
-                    .. "progress: old turns you recall get re-pasted into context and can "
-                    .. "displace the task at hand. Only when the window truly lacks it (user "
-                    .. "said 上次/之前, or verifying an old conclusion). "
+                description = "查记忆：按关键词召回 ONE specific missing fact。结果是打分排序的无时序"
+                    .. "碎片，所以只用在「窗口里确实没有、又非查不可」的一句事实（用户说 上次/之前、"
+                    .. "核对旧结论）。要「之前按什么顺序发生了什么」用 history，别用这个翻历史。"
                     .. "kind 收窄层级（fact/epoch/working/turn/user）：已定结论用 fact。",
                 parameters = {
                     type = "object",
@@ -562,8 +561,32 @@ function M:schemas()
                         max_chars = { type = "integer" },
                         kind = { type = "string",
                             description = "只召回某一层：fact | epoch | working | turn | user" },
+                        transcript = { type = "boolean",
+                            description = "额外捞原始 msg/ 原文（900 字/条、总 4000 字）。默认关："
+                                .. "要原文按顺序读历史用 history" },
                     },
                     required = { "query" },
+                },
+            },
+        },
+        {
+            type = "function",
+            ["function"] = {
+                name = "history",
+                description = "按顺序读原始对话（不是搜索）：默认最近 limit 条，offset 往前翻，role 过滤 "
+                    .. "user/assistant/tool。要 review 进度、找回顺序用这个；要一句孤立事实用 recall。",
+                parameters = {
+                    type = "object",
+                    properties = {
+                        limit = { type = "integer", description = "条数，默认 40" },
+                        offset = { type = "integer",
+                            description = "从末尾往前跳过多少条（翻更早的），默认 0" },
+                        role = { type = "string",
+                            description = "只取某一角色：user | assistant | tool" },
+                        session_id = { type = "string", description = "默认当前会话" },
+                        item_chars = { type = "integer", description = "单条上限，默认 4000" },
+                        max_chars = { type = "integer", description = "总量上限，默认 30000" },
+                    },
                 },
             },
         },
@@ -1997,7 +2020,8 @@ function M:execute(name, args)
             local item_chars = tonumber(args.item_chars) or 900
             local total_chars = tonumber(args.max_chars) or 4000
             local items = self.memory:recall(args.query, args.limit or 5,
-                { session_id = sid, transcript = true, item_chars = item_chars,
+                { session_id = sid, transcript = args.transcript == true,
+                  item_chars = item_chars,
                   kind = args.kind,
                   cwd = self.ctx and self.ctx.session and self.ctx.session.cwd })
             -- 共享库（其他 agent 写的）单独算，排在本地结果后面：本地是本机亲眼所见，
@@ -2030,6 +2054,42 @@ function M:execute(name, args)
                 end
                 out[#out + 1] = line
                 used = used + #line + 1
+            end
+            return table.concat(out, "\n")
+        elseif name == "history" then
+            if not self.memory then return "error: memory disabled" end
+            local sid = args.session_id
+                or (self.ctx and self.ctx.session and self.ctx.session.id)
+            if not sid then return "error: no session id" end
+            local rows, meta = self.memory:history(sid, {
+                limit = tonumber(args.limit), offset = tonumber(args.offset),
+                role = args.role, item_chars = tonumber(args.item_chars),
+                max_chars = tonumber(args.max_chars),
+            })
+            if #rows == 0 then
+                return string.format("no history in session %s (last msg #%s)",
+                    tostring(sid), tostring(meta.last or 0))
+            end
+            local out = { string.format("session %s · msg #%s..#%s / %s%s%s",
+                tostring(sid), tostring(meta.from), tostring(meta.to), tostring(meta.last),
+                (tonumber(meta.dropped) or 0) > 0
+                    and string.format(" · 更早 %d 条被 max_chars 丢掉（调大或加 offset）", meta.dropped)
+                    or "",
+                args.role and (" · role=" .. tostring(args.role)) or "") }
+            for _, r in ipairs(rows) do
+                local c = tostring(r.content or "")
+                if type(r.tool_calls) == "table" then
+                    local names = {}
+                    for _, tc in ipairs(r.tool_calls) do
+                        names[#names + 1] = tostring(tc["function"] and tc["function"].name or "?")
+                    end
+                    c = (c ~= "" and (c .. " ") or "") .. "→" .. table.concat(names, ",")
+                end
+                if r.truncated then
+                    c = c .. string.format("…(+%d 字)", r.truncated.chars - r.truncated.shown)
+                end
+                out[#out + 1] = string.format("#%s %s %s: %s", tostring(r.seq),
+                    r.ts and os.date("%m-%d %H:%M", r.ts) or "--", tostring(r.role), c)
             end
             return table.concat(out, "\n")
         elseif name == "todo" then

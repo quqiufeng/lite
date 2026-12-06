@@ -1096,6 +1096,83 @@ function M:max_turn(session_id)
     return math.max(max_n, by_meta)
 end
 
+-- 按 seq 顺序读原始对话（history）。和 recall 的分工是本质的，不能互相代劳：
+--   recall  = 关键词命中 + 打分排序 + 截断 →「哪几条跟我现在这句话像」，无时序；
+--   history = 从第 N 条到第 M 条原序读出     →「当时到底按什么顺序发生了什么」。
+-- 拿 recall 翻历史得到的是无时序碎片（这就是把「名词匹配」当「按时间读」的由来）；
+-- 拿 history 查事实等于整段灌进上下文。默认给最近 limit 条，offset 用来往前翻。
+function M:history(session_id, opts)
+    opts = opts or {}
+    local id = tostring(session_id)
+    local limit = math.max(1, tonumber(opts.limit) or 40)
+    local offset = math.max(0, tonumber(opts.offset) or 0)
+    local max_chars = tonumber(opts.max_chars) or 30000
+    local item_chars = tonumber(opts.item_chars) or 4000
+    local want = opts.role
+    local prefix = string.format("/agent/session/%s/msg/", id)
+
+    local meta = self:session_meta(id)
+    local last = tonumber(meta and meta.messages) or 0
+
+    -- 扫窗口从 hi 往前退。有 role 过滤时窗口要放大：一轮里 tool/assistant
+    -- 通常压过 user（实测 911 条里 735 user 但尾部全是 tool），窗口刚好卡在
+    -- 工具调用上就会「明明有 user 却说没有」。按需倍增，最多退到第 1 条。
+    local hi = last > 0 and (last - offset) or 0
+    if last > 0 and hi < 1 then return {}, { last = last, from = 0, to = 0 } end
+    local picked, rows
+    local width = want and math.max(limit * 4, 40) or limit
+    while true do
+        if last > 0 then
+            local lo = math.max(1, hi - width + 1)
+            rows = self:search_range(prefix .. string.format("%08d", lo),
+                prefix .. string.format("%08d", hi) .. "~", { max_results = 0 })
+        else
+            -- meta.messages 缺失（老库/被清过）：只能全扫，取尾部
+            rows = self:search_prefix(prefix, { max_results = 0 })
+        end
+        picked = {}
+        for _, r in ipairs(rows or {}) do
+            local ok, m = pcall(cjson.decode, r.value)
+            if ok and type(m) == "table" and (not want or m.role == want) then
+                picked[#picked + 1] = {
+                    seq = tonumber(tostring(r.key):match("/(%d+)$")),
+                    role = m.role, content = m.content, ts = m.ts,
+                    tool_call_id = m.tool_call_id, tool_calls = m.tool_calls,
+                }
+            end
+        end
+        local exhausted = last <= 0 or hi - width + 1 <= 1
+        if not want or #picked >= limit or exhausted then break end
+        width = width * 4
+    end
+    if not rows or #rows == 0 then return {}, { last = last, from = 0, to = 0 } end
+    -- 窗口比 limit 宽时只留最近的 limit 条（原始对话要的是「最近的」）
+    while #picked > limit do table.remove(picked, 1) end
+
+    -- 字符预算：从最新往回累加，超了就从最老的丢。原文一条就可能几 KB，
+    -- 不设闸门会和 recall 一样把窗口冲掉（历史信息的代价必须可见、可控）。
+    local total, keep_from = 0, 1
+    for i = #picked, 1, -1 do
+        local c = tostring(picked[i].content or "")
+        if #c > item_chars then
+            picked[i].content = c:sub(1, item_chars)
+            picked[i].truncated = { chars = #c, shown = item_chars }
+            c = picked[i].content
+        end
+        total = total + #c
+        if total > max_chars then keep_from = i + 1; break end
+    end
+    if keep_from > 1 then
+        local kept = {}
+        for i = keep_from, #picked do kept[#kept + 1] = picked[i] end
+        picked = kept
+    end
+
+    local from = picked[1] and picked[1].seq or 0
+    local to = picked[#picked] and picked[#picked].seq or 0
+    return picked, { last = last, from = from, to = to, dropped = keep_from - 1 }
+end
+
 function M:session_messages(session_id, limit)
     limit = limit or 20
     local id = tostring(session_id)

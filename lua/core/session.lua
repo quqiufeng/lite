@@ -329,8 +329,16 @@ function M:append(msg)
         end
         local count = tonumber(meta and meta.messages) or 0
         if count > self.seq then self.seq = count + 1 end
+        -- msg 存进 memory 时必须带 ts。不带的话 memory.recall 里 `it.ts == nil`
+        -- → age=0 → decay=1.0，于是「这条是不是很久以前说的」在 msg 层全判成
+        -- 「刚说完」，DECAY_DAYS 那套老化对原始对话完全失效。
+        -- 只加在 memory 那一份：jsonl 和发给 API 的 self.messages 保持干净
+        -- role/content，否则 restore 会把多余字段带回请求体（严格实现会 400）。
+        local mem_copy = {}
+        for k, v in pairs(stored) do mem_copy[k] = v end
+        mem_copy.ts = os.time()
         self.memory:put("/agent/session",
-            self.id .. "/msg/" .. string.format("%08d", self.seq), stored, ttl)
+            self.id .. "/msg/" .. string.format("%08d", self.seq), mem_copy, ttl)
 
         -- 只保留最近 raw_keep 条原始消息；更老的由 turn 摘要/recall 兜底。
         if self.raw_keep > 0 and self.seq > self.raw_keep then
