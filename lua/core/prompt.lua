@@ -202,6 +202,23 @@ function M.runtime_block(ctx, opts)
     if #names > 0 then
         lines[#lines + 1] = "Tool names available in this process: " .. table.concat(names, ", ") .. "."
     end
+    -- 模式开着时，把「开着什么 + 拿什么关」写进上下文。光在工具清单里有 modes 不够：
+    -- 模型不会自己去看状态栏，结果是关早了，或者一直开着不管；更糟的是去 bash 里 kill 轮询进程。
+    -- 开着的模式与关法同源（core/modes.lua 的名字表 + `modes` 工具）。
+    local states = ctx and ctx.settings and ctx.settings.mode_states
+    local on = type(states) == "function" and states() or nil
+    if on and #on > 0 then
+        local Modes = require("core.modes")
+        -- 举例用第一个开着的模式名，模型照抄就有效；全关/单关两种写法都写出来，
+        -- 否则它只知道「有个 modes 工具」，参数还得自己猜。
+        local one = string.format('{"mode":"%s"}', on[1])
+        lines[#lines + 1] = string.format(
+            "TUI mode(s) currently ON: %s. Terminate them by calling the `modes` tool: "
+            .. "`modes {}` switches off every mode that is on, `modes %s` just %s "
+            .. "(same as the user typing `#退出`). Do not kill the polling process with bash — "
+            .. "the tool reports what actually closed.",
+            Modes.describe(on), one, Modes.label(on[1]))
+    end
     local turn = tonumber(opts.turn)
     local max_turns = tonumber(opts.max_turns)
         or tonumber(ctx and ctx.settings and ctx.settings.max_turns)

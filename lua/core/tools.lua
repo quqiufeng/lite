@@ -50,7 +50,7 @@ local READ_LINE_MAX = 2000
 local BUILTIN_TOOLS = {
     bash = true, web = true, read = true, resize = true, native = true,
     write = true, edit = true, remember = true, recall = true, todo = true,
-    lua = true, reboot = true, shutdown = true,
+    lua = true, reboot = true, shutdown = true, modes = true,
 }
 
 local function shq(s)
@@ -651,6 +651,30 @@ function M:schemas()
                     .. "Use it when the work is done or when the user asked to stop — not as "
                     .. "a way to escape a failing tool.",
                 parameters = { type = "object", properties = {} },
+            },
+        },
+        {
+            type = "function",
+            ["function"] = {
+                name = "modes",
+                description = "Turn off interactive TUI modes the user switched on — the "
+                    .. "same thing as the user typing `#退出[<mode>]`: watchdog(监工), "
+                    .. "monitor(监控), wx(微信), voice(语音). Does NOT exit the process "
+                    .. "(that is `shutdown`) and does not stop your own turn. Omit `mode` "
+                    .. "to switch off everything that is currently on. Use it when the "
+                    .. "work those modes were driving is finished, or when the user asks "
+                    .. "you to stop one of them.",
+                parameters = {
+                    type = "object",
+                    properties = {
+                        mode = {
+                            type = "string",
+                            description = "watchdog(监工) / monitor(监控) / wx(微信) / "
+                                .. "voice(语音) / all; comma-separated is accepted "
+                                .. "(e.g. \"wx,voice\"). Omit = all.",
+                        },
+                    },
+                },
             },
         },
     }
@@ -2114,6 +2138,21 @@ function M:execute(name, args)
             self.ctx.settings.exit = true
             return "shutdown requested: lite will exit after this turn. Session, memory "
                 .. "and todo stay on disk; no auto-resume (unlike reboot)."
+        elseif name == "modes" then
+            -- 关模式的落点在 TUI（状态全在 loop.lua 的闭包里）。core 不认识 tui，
+            -- 所以走 ctx.settings 上注册的回调 —— 和 settings.exit / settings.reboot
+            -- 同一条路子：core 置意图，tui 消费。
+            local Modes = require("core.modes")
+            local names, err = Modes.parse(args.mode)
+            if not names then return "error: " .. err end
+            local fn = self.ctx and self.ctx.settings and self.ctx.settings.on_mode_off
+            if type(fn) ~= "function" then
+                return "no TUI attached (" .. tostring(names and Modes.describe(names))
+                    .. "): these modes only exist in the interactive TUI, nothing to turn off here"
+            end
+            local ok, res = pcall(fn, names)
+            if not ok then return "error: " .. tostring(res) end
+            return tostring(res)
         end
         local helper_out = self:_run_helper_tool(name, args)
         if helper_out ~= nil then return helper_out end

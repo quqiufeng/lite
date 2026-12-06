@@ -82,7 +82,13 @@ function M.render(screen, y, w, ctx, info)
     if type(info.watchdog) == "number" then
         watch = string.format(" watch:%ds", info.watchdog)
     end
-    local right = mem .. cache .. ctxpct .. todo .. queued .. recall .. wx .. watch .. " · " .. status .. " "
+    -- 监控开着要常亮：它会在你离开后自己发消息，状态栏不说等于偷偷动。
+    local mon = ""
+    if type(info.monitor) == "string" and info.monitor ~= "" then
+        mon = " " .. info.monitor
+    end
+    local right = mem .. cache .. ctxpct .. todo .. queued .. recall .. wx .. watch .. mon
+        .. " · " .. status .. " "
     local lw, rw = utf8.width_str(left), utf8.width_str(right)
     if lw + rw + 1 > w then
         local keep = math.max(1, w - rw - 2)
