@@ -1,5 +1,5 @@
 -- lite 入口：--check / --once / --recall；支持 --json 供 agent 驱动。
-local VERSION = "0.1.1"
+local VERSION = "0.1.2"
 
 local function shq(s)
     return "'" .. tostring(s):gsub("'", "'\\''") .. "'"

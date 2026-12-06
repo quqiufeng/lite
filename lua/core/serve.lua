@@ -31,7 +31,7 @@ function M.stop_reason(settings)
     return nil
 end
 
-local VERSION = "0.1.1"
+local VERSION = "0.1.2"
 local REPLAY_MAX = 500
 
 local function shq(s)
