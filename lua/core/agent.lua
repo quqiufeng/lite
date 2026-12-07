@@ -1443,7 +1443,10 @@ function M:_loop(text, stream)
                 ctx:emit("tool_start", name, args)
 
                 local function run_tool()
-                    if self.async and name == "bash" and self.tools.start_bash then
+                    -- background 要同步返回（命令已 detach），不能 yield proc：
+                    -- 前台再 poll 它就回到「120s 一到 killpg」的老路上。
+                    if self.async and name == "bash" and self.tools.start_bash
+                        and not self.tools.flag(args.background) then
                         local proc, perr = self.tools:start_bash(args.command or "")
                         if not proc then return "error: " .. tostring(perr) end
                         local out = coroutine.yield({ kind = "proc", proc = proc })

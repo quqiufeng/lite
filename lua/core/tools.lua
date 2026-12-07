@@ -360,10 +360,24 @@ function M:schemas()
             type = "function",
             ["function"] = {
                 name = "bash",
-                description = "Run a shell command on the host. Network access (curl/wget) is allowed; use bash for builds/tests and live external data. Do not inspect repository files with it unless the user asks about the project.",
+                description = "Run a shell command on the host. Network access (curl/wget) is allowed; use bash for builds/tests and live external data. Do not inspect repository files with it unless the user asks about the project. "
+                    .. "Short commands (ls, git, grep, cat, one-shot checks) run directly in the foreground: "
+                    .. "just call bash and wait. Foreground calls are killed at 120s (exit 124), so reserve "
+                    .. "background=true for work that may exceed that (builds, test suites, ffmpeg, "
+                    .. "downloads, servers): it returns at once with a pid and a log path, and the command "
+                    .. "keeps running across turns. Do not background trivially fast commands — it only "
+                    .. "adds a second round trip.",
                 parameters = {
                     type = "object",
-                    properties = { command = { type = "string" } },
+                    properties = {
+                        command = { type = "string" },
+                        background = {
+                            type = "boolean",
+                            description = "true = run detached (nohup) and return pid + log path "
+                                .. "immediately instead of waiting. Follow it with "
+                                .. "`tail -n 40 <log>` and `cat <rc> 2>/dev/null || echo RUNNING`.",
+                        },
+                    },
                     required = { "command" },
                 },
             },
@@ -705,8 +719,9 @@ function M:schemas()
     return list
 end
 
-function M:start_bash(command)
-    local run
+-- 三条 bash 通道（同步 / TUI 异步 / 后台 nohup）共用同一套包装：
+-- env 前缀 + 可选沙箱。返回要执行的命令行，或 nil+错误。
+function M:_shell_cmd(command)
     local command2 = self:_env_prefix() .. command
     if self.sandbox then
         local wrapped, serr = Sandbox.wrap(command2, {
@@ -714,18 +729,25 @@ function M:start_bash(command)
             network = self.sandbox_net,
         })
         if not wrapped then return nil, serr end
-        run = wrapped
-    else
-        run = "bash -lc " .. shq(command2)
+        return wrapped
     end
+    return "bash -lc " .. shq(command2)
+end
+
+function M:start_bash(command)
+    local run, err = self:_shell_cmd(command)
+    if not run then return nil, err end
     return Proc.new(run, { timeout = 120 })
 end
 
 -- 退出码 → 一句话语义：模型不用猜 124/127 是什么。
-function M.exit_note(rc)
+-- sec 是本次实际的超时值（前台 120s / 后台 LITE_JOB_MAX）：硬编码会让提示语说假话。
+function M.exit_note(rc, sec)
     rc = tonumber(rc)
     if not rc or rc == 0 then return "" end
-    if rc == 124 then return "\n[exit 124: timed out (120s)]" end
+    if rc == 124 then
+        return "\n[exit 124: timed out (" .. tostring(sec or 120) .. "s)]"
+    end
     if rc == 126 then return "\n[exit 126: cannot execute (permission denied)]" end
     if rc == 127 then return "\n[exit 127: command not found]" end
     return "\n[exit " .. tostring(rc) .. "]"
@@ -794,21 +816,79 @@ function M:wait(args)
     return self:wait_result(sec, args, clamped)
 end
 
-function M:bash(command)
-    local cmd
-    local command2 = self:_env_prefix() .. command
-    if self.sandbox then
-        local wrapped, serr = Sandbox.wrap(command2, {
-            cwd = self.real_root or normalize(self.cwd),
-            network = self.sandbox_net,
-        })
-        if not wrapped then return "error: " .. tostring(serr) end
-        cmd = wrapped
-    else
-        cmd = "bash -lc " .. shq(command2)
-    end
+-- 后台长跑：nohup + setsid 拉进自己的会话，立刻返回 pid / 日志路径，命令跨轮继续跑。
+--
+-- 为什么不是把前台的 120s 调大：调大只是把墙往后挪，模型照样只能靠撞墙知道上限；
+-- 而且 SIGKILL 打断编译会留下半写的 .o、没 flush 的输出（proc.lua:poll 的 timeout 分支）。
+-- 后台模式两件事一起避开：不受前台超时约束，输出直接落盘，随时 tail，退出码也在盘上。
+M.BASH_SEC = 120
 
-    local p = io.popen("timeout 120 " .. cmd .. " 2>&1; echo __lite_rc=$?", "r")
+-- 模型经常把布尔写成字符串（"true"/"1"），只认 `== true` 会静默退回前台。
+function M.flag(v)
+    if v == true then return true end
+    if type(v) == "number" then return v ~= 0 end
+    if type(v) == "string" then
+        local s = v:lower()
+        return s == "true" or s == "1" or s == "yes"
+    end
+    return false
+end
+
+M.JOB_DIR = os.getenv("LITE_JOB_DIR") or ((os.getenv("TMPDIR") or "/tmp") .. "/lite-jobs")
+M.JOB_MAX = tonumber(os.getenv("LITE_JOB_MAX") or "") or 3600
+local job_seq = 0
+
+-- LuaJIT 没有 os.getpid；日志名带自己的 pid，多实例同秒起任务才不会撞名。
+local function self_pid()
+    local f = io.open("/proc/self/stat", "rb")
+    if not f then return 0 end
+    local s = f:read("*l") or ""
+    f:close()
+    return tonumber(s:match("^(%d+)")) or 0
+end
+
+-- 同步返回。注意它**不 yield proc**：整条命令已经 detach 到自己的会话，
+-- 前台再 poll 它没有任何意义（那才是原来 120s 一到就 killpg 的来路）。
+function M:bash_background(command)
+    if tostring(command or "") == "" then return "error: background needs command" end
+    local cmd, err = self:_shell_cmd(command)
+    if not cmd then return "error: " .. tostring(err) end
+
+    local dir = M.JOB_DIR
+    -- 顺手清两天前的旧日志（只在这个目录里，别处不碰），否则 /tmp 会一直长。
+    os.execute("mkdir -p " .. shq(dir) .. " 2>/dev/null; "
+        .. "find " .. shq(dir) .. " -maxdepth 1 -type f -mmin +2880 -delete 2>/dev/null")
+    job_seq = job_seq + 1
+    local base = string.format("%s/j%d-%d-%d", dir, self_pid(), os.time(), job_seq)
+    local log, rcfile = base .. ".log", base .. ".rc"
+    local script = "{\ntimeout " .. tostring(M.JOB_MAX) .. " " .. cmd .. "\n} > " .. shq(log)
+        .. " 2>&1\necho $? > " .. shq(rcfile)
+    local p = io.popen(
+        "setsid nohup bash -c " .. shq(script) .. " </dev/null >/dev/null 2>&1 & echo $!", "r")
+    if not p then return "error: cannot start background job" end
+    local pid = tonumber(p:read("*l") or "")
+    p:close()
+    if not pid then return "error: cannot read background pid" end
+
+    return table.concat({
+        string.format("background job started (pid %d) — it keeps running after this call.", pid),
+        "log: " .. log,
+        "exit code: " .. rcfile .. " (file absent = still running)",
+        string.format("hard cap: %ds (LITE_JOB_MAX), then exit 124", M.JOB_MAX),
+        string.format("follow: bash(\"tail -n 40 %s\") · still running? "
+            .. "bash(\"cat %s 2>/dev/null || echo RUNNING\")", log, rcfile),
+    }, "\n")
+end
+
+function M:bash(command, args)
+    if type(args) == "table" and M.flag(args.background) then
+        return self:bash_background(command)
+    end
+    local cmd, serr = self:_shell_cmd(command)
+    if not cmd then return "error: " .. tostring(serr) end
+
+    local p = io.popen("timeout " .. tostring(M.BASH_SEC) .. " " .. cmd
+        .. " 2>&1; echo __lite_rc=$?", "r")
     if not p then return "error: cannot start bash" end
     local out = p:read("*a") or ""
     p:close()
@@ -817,7 +897,7 @@ function M:bash(command)
     if not rc then
         out = out .. "\n[exit nonzero]"
     else
-        out = out .. M.exit_note(rc)
+        out = out .. M.exit_note(rc, M.BASH_SEC)
     end
     return truncate_mid(out, BASH_MAX_OUT)
 end
@@ -2080,7 +2160,7 @@ function M:execute(name, args)
     local p_t0 = prof and prof.now_ms()
     local ok, out = pcall(function()
         if name == "bash" then
-            return self:bash(args.command or "")
+            return self:bash(args.command or "", args)
         elseif name == "wait" then
             return self:wait(args)
         elseif name == "web" then

@@ -72,7 +72,10 @@ MUST NOT：`python`/`sed -i` 改仓库文件（用 `edit`/`write`）；Chrome/We
 - **HTML→PNG 三件套**走 `build/liblite_html.so`，与 `liblitehtml.so.0`/`libgumbo.so.0` 同目录靠 `$ORIGIN`：
   源码树要 `/opt/litehtml` 才能**编**，安装版不必也能**跑**；缺库别误读成「liblite_html 没编译」。
 - 工具输出 ≤32KB 头尾双端裁；`read` 文本限 workspace，图片可读 `$TMPDIR:/tmp:/var/tmp`，多文件用
-  `paths`；`bash` 可异步长跑，TUI `Ctrl+C` 取消。回归测试先 commit 出 FAIL 再修。
+  `paths`；**短命令（ls/git/grep/单次检查）直接 `bash` 前台跑，别套 background**——套了只多一轮往返；
+  `bash` 前台 120s 硬超时（exit 124），只有长活（编/测/转码/服务）才 `background=true`：
+  nohup+setsid 拉走、立刻回 pid + 日志/rc 路径，跨轮继续；上限 `LITE_JOB_MAX`(3600s) 兜底别当空闲
+  （跑着就要 `wait` 盯）。TUI `Ctrl+C` 取消。回归测试先 commit 出 FAIL 再修。
 - `finish_reason: length` = 撞 `LITE_MAX_OUTPUT_TOKENS`，**参数被截断不是写错 JSON**：拆小（长文档用
   `write` 的 `append=true`），别原样重试。
 
@@ -142,15 +145,24 @@ MUST NOT：`python`/`sed -i` 改仓库文件（用 `edit`/`write`）；Chrome/We
    封装到 `lua/ffi/<feature>.lua`，在 `lua/core/tools.lua` 暴露）。
 3. **只跑一次** → `lua` 内联（进程外 30s 超时，崩了不带崩 agent），不落盘。
 
-**改过 C/C++ 就必须重编再 `/reboot`**（reboot 只重启进程、不编译；进程内 `ffi.load` 的同路径换不掉）：
+**改过 C/C++ 就必须重编 → 起验证实例跑真 prompt → 才 `/reboot`**（reboot 只重启进程、不编译；进程内
+`ffi.load` 的同路径换不掉）：
 
 1. 仓库 C/C++ → `./tools/build.sh`；**跑安装版就 `./tools/release.sh`**（`lua/` 是软链、`build/liblite_*.so`
    是 install 时的实体拷贝，只 build 会「新源码配旧二进制」；对不上就比两处 `.so` 大小）。
 2. `helper/<x>.c` → `native action=build name=x`（每次出新 `<name>-<ts>.so`，免重启生效）。
 3. 先进程外验：`./tools/lite-lua -e …` 或 `native action=run`，喂真实输入 + 空/非法/超限三边界。
-4. `/reboot` 让新 `.so` 与 schema 进清单，再跑真实用例 + `./tools/test.sh`（ABI 改了忘改 cdef 在这炸）。
+4. **起一个验证实例走完真回合，过了才 reboot**：
+   `./tools/run.sh serve --readonly --host 127.0.0.1 --port <备用>` —— 主进程占着 `mem.lock`，
+   `--readonly` 才起得来；它跑的是**仓库树**（不是安装版），所以验的就是刚编的东西。
+   然后 `curl -X POST …/prompt -d '{"prompt":"…"}'` 发一条**会走到新代码**的用例，判据看**返回文本**，
+   **不能看 `/health`**：锁被占时它照样回 `live:true`，schema 还是旧的（`tools/serve_up.sh:197` 记着
+   这种假成功——部署看着没问题、跑的还是旧二进制）。
+5. `/reboot` 让新 `.so` 与 schema 进清单，再跑真实用例 + `./tools/test.sh`（ABI 改了忘改 cdef 在这炸）。
 
-别跳步：只改 C 不重编就 reboot、拿 `native build` 冒充 `./tools/build.sh`、改完 C 直接 `shutdown`。
+验证实例是只读的，**验不到落盘路径**（`mem.bin`/session/compact 的写只有 `test.sh` 覆盖）；动过这些照样
+跑全量回归。别跳步：只改 C 不重编就 reboot、拿 `native build` 冒充 `./tools/build.sh`、改完 C 直接
+`shutdown`。
 
 **清单冻结，派发动态**：schema 启动扫一次并 memo（保前缀缓存），执行侧每次读盘（`loadfile` 重读、`.so` 按
 `<name>.json` 重新 `ffi.load`）。所以改已存在插件的 `run`、`native build` 出新 `.so`、新建 `helper/x.lua`
