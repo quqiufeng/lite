@@ -408,9 +408,9 @@ local function asr_cmd(c)
     shq(c.bin), shq(c.model), shq(c.lang), shq(c.thread))
 end
 
--- 起常驻循环；重复 start 幂等
--- loop 是 setsid 起的后台进程：若因麦克风被别的程序独占而秒退，光看 M.handle
--- 非空会在 UI 留下"语音模式已开启"的假状态（用户对着说话毫无反应）。所以探活。
+-- 判活只看 pid：loop 是 setsid 起的后台进程，若因麦克风被别的程序独占而秒退，
+-- 光看「登记过 pid」会在 UI 留下"语音模式已开启"的假状态（用户对着说话毫无反应）。
+-- 所以注册的 M.pid 一律要用 kill -0 复核一遍，见 M.running / check_dead。
 local function alive(pid)
   if not pid or pid <= 0 then return false end
   local rc = os.execute(string.format("kill -0 %d 2>/dev/null", pid))
@@ -419,16 +419,19 @@ end
 
 -- 清理上一代 lite 留下的孤儿循环：重启后 TUI 的 voice_on 清零，但后台 bash 还活着、
 -- 占着麦克风，不清理的话新循环的 ffmpeg 会秒退（Device or resource busy）。
--- 只认「首词 bash、次词 = **我们自己的**临时目录里的 loop.sh」的进程：早先只匹配
--- `/loop%.sh$`，会把用户自己的 `bash ~/work/loop.sh` 一起 TERM 掉（同一个用户名下
--- 谁都可以叫 loop.sh）。现在目录名带本进程 pid + 启动时刻（见 M.start），认得准。
+-- 只认「首词 bash、次词 = 语音临时目录里的 loop.sh」的进程：早先只匹配 `/loop%.sh$`，
+-- 会把用户自己的 `bash ~/work/loop.sh` 一起 TERM 掉（同一个用户名下谁都可以叫 loop.sh）。
+-- 所以第二种词必须是 /tmp/lite-voice-<数字>[-<数字>]/ 这种形状。
 local function is_voice_loop(cl)
   local w = {}
   for t in cl:gmatch("[^%z%s]+") do w[#w + 1] = t if #w >= 2 then break end end
   if #w < 2 then return false end
   local base = w[1]:match("([^/]+)$") or w[1]
   if base ~= "bash" and base ~= "sh" then return false end
-  -- /tmp/lite-voice-<pid>-<epoch>/loop.sh ；老格式 /tmp/lite-voice-<epoch>/loop.sh 也认
+  -- 新形状 /tmp/lite-voice-<pid>-<epoch>/loop.sh（见 M.start，认得准）；
+  -- 老形状 /tmp/lite-voice-<epoch>/loop.sh 不带 pid，却是**升级前**那个实例留下的循环
+  -- ——reap_orphans 的全部意义就是收拾它，删了这条就只能等人手 kill。
+  -- 什么时候能删：确认没有部署环境还跑着 pid+epoch 之前的版本。
   return w[2]:match("^/tmp/lite%-voice%-(%d+)%-%d+/loop%.sh$") ~= nil
     or w[2]:match("^/tmp/lite%-voice%-(%d+)/loop%.sh$") ~= nil
 end
@@ -495,8 +498,32 @@ local function reap_orphans()
   if killed > 0 then os.execute("sleep 0.8") end
 end
 
+-- 死因：只在这一刻读一次盘（每拍都读太贵）。取每份日志的最后一行——ffmpeg 的
+-- "Device or resource busy" 就在尾部，取开头只会拿到一句无害的启动横幅。
+-- M.start 的秒退报错和 check_dead 的 on_stop 原因共用它：以前 M.start 自己另抄了一份
+-- 「整份日志尾部 400 字」，两处口径不同，同一次失败在启动时和在跑挂时报的都不一样。
+local function death_reason(dir)
+  local why
+  for _, n in ipairs({ "ff.log", "err.log", "out.log" }) do
+    local fh = io.open(dir .. "/" .. n, "r")
+    if fh then
+      local s = fh:read("*a") or ""
+      fh:close()
+      local last
+      for line in s:gmatch("[^\n]+") do
+        if line:match("%S") then last = line end
+      end
+      if last then why = n .. ": " .. last end
+    end
+  end
+  why = (why or "无日志"):gsub("%s+$", "")
+  if #why > 200 then why = "…" .. why:sub(-200) end
+  return why
+end
+
+-- 起常驻循环；重复 start 幂等（活着就直接返回 true）
 function M.start()
-  if M.handle and M.running() then return true end
+  if M.running() then return true end
   reap_orphans()
   local ok, err = M.available()
   if not ok then return false, err end
@@ -522,45 +549,15 @@ function M.start()
   local pf = io.open(dir .. "/pid", "r")
   M.pid = pf and tonumber((pf:read("*l") or ""):match("%d+")) or nil
   if pf then pf:close() end
-  M.handle = M.pid or -1
   -- 起来后立刻探活：麦克风被独占时 ffmpeg 秒退，必须当场报错，
   -- 不能记个 pid 就当"已开启"（否则 UI 显示在听、实际一个字节没采）。
   for _ = 1, 5 do
     if alive(M.pid) then return true end
     os.execute("sleep 0.2")
   end
-  local detail = ""
-  for _, f in ipairs({ "ff.log", "err.log", "out.log" }) do
-    local fh = io.open(dir .. "/" .. f, "r")
-    if fh then
-      local s = fh:read("*a") or ""
-      fh:close()
-      if s ~= "" then detail = detail .. f .. ": " .. s:sub(-400) .. "\n" end
-    end
-  end
-  M.handle, M.pid = nil, nil
+  local detail = death_reason(dir)
+  M.pid = nil
   return false, "语音采集启动后立即退出（多半是麦克风被别的进程独占）\n" .. detail
-end
-
--- 死因：只在这一刻读一次盘（每拍都读太贵）。取每份日志的最后一行——ffmpeg 的
--- "Device or resource busy" 就在尾部，取开头只会拿到一句无害的启动横幅。
-local function death_reason(dir)
-  local why
-  for _, n in ipairs({ "ff.log", "err.log", "out.log" }) do
-    local fh = io.open(dir .. "/" .. n, "r")
-    if fh then
-      local s = fh:read("*a") or ""
-      fh:close()
-      local last
-      for line in s:gmatch("[^\n]+") do
-        if line:match("%S") then last = line end
-      end
-      if last then why = n .. ": " .. last end
-    end
-  end
-  why = (why or "无日志"):gsub("%s+$", "")
-  if #why > 200 then why = "…" .. why:sub(-200) end
-  return why
 end
 
 -- 采集循环自己退了（麦克风被拔 / 被别的程序抢走 / ffmpeg 崩了）：状态必须跟着退。
@@ -569,20 +566,20 @@ end
 -- 的那条路，探活放这儿才盖得住；kill -0 要 fork，所以按 CHECK_SEC 节流。
 local CHECK_SEC = 2
 local function check_dead(force)
-  if not M.handle or not M.pid then return false end
+  if not M.pid then return false end
   local now = os.time()
   if not force and M.last_check and now - M.last_check < CHECK_SEC then return false end
   M.last_check = now
   if alive(M.pid) then return false end
   local dir = M.dir
-  M.handle, M.pid = nil, nil
+  M.pid = nil
   M.exit_detail = dir and death_reason(dir) or "采集进程已退出"
   if M.on_stop then pcall(M.on_stop, M.exit_detail) end
   return true
 end
 
 function M.running()
-  if not M.handle then return false end
+  if not M.pid then return false end
   -- 进程已死就清掉状态并通知 UI 同步，避免残留"已开启"假象
   if check_dead(true) then return false end
   return true
@@ -601,11 +598,11 @@ local function kill_loop(pid)
 end
 
 function M.stop()
-  if not M.dir then M.handle = nil return true end
+  if not M.dir then M.pid = nil return true end
   local f = io.open(M.dir .. "/stop", "w")
   if f then f:write("1") f:close() end
   kill_loop(M.pid)
-  M.handle, M.pid = nil, nil
+  M.pid = nil
   M.exit_detail = nil            -- 主动关的不算"自己死了"
   -- 外部(插件等)停语音时通知 UI 同步状态,避免 TUI 以为还在听
   if M.on_stop then pcall(M.on_stop) end

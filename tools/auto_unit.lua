@@ -6582,9 +6582,10 @@ do
     local why
     V.on_stop = function(r) why = r end
 
-    V.dir, V.handle, V.pid, V.last_check = vd, "h", DEAD, nil
+    -- 状态只有 V.pid 一个字段（早先还有个恒等于 pid 的 V.handle，已删）
+    V.dir, V.pid, V.last_check = vd, DEAD, nil
     check(V.running() == false, "voice running() reports a loop that died on its own")
-    check(V.handle == nil and V.pid == nil, "voice running() clears the dead state")
+    check(V.pid == nil, "voice running() clears the dead state")
     check(why ~= nil and why:find("Device or resource busy", 1, true) ~= nil,
         "voice reports the death reason (last log line, not the banner)")
 
@@ -6592,18 +6593,18 @@ do
     local ib = io.open(vd .. "/inbox.txt", "w")
     if ib then ib:write("说点什么\n") ib:close() end
     why = nil
-    V.dir, V.handle, V.pid, V.last_check, V.offset = vd, "h", DEAD, nil, 0
+    V.dir, V.pid, V.last_check, V.offset = vd, DEAD, nil, 0
     local lines = V.poll()
     check(#lines == 1 and trash(lines[1]) == "说点什么",
         "voice poll still returns the line written before the loop died")
-    check(why ~= nil and V.handle == nil, "voice poll notices the death (UI turns the light off)")
+    check(why ~= nil and V.pid == nil, "voice poll notices the death (UI turns the light off)")
 
     -- 主动关：不算死，不能把死因甩给用户；状态与 stop 文件都要落
     why = "sentinel"
-    V.dir, V.handle, V.pid = vd, "h", DEAD
+    V.dir, V.pid = vd, DEAD
     check(V.stop() == true, "voice stop returns ok")
     check(io.open(vd .. "/stop", "r") ~= nil, "voice stop writes the stop file")
-    check(V.handle == nil and V.pid == nil, "voice stop clears the state")
+    check(V.pid == nil, "voice stop clears the state")
     check(why == nil, "voice stop is a deliberate stop, not a death")
 
     os.execute("rm -rf '" .. vd .. "'")
