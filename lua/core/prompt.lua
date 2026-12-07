@@ -153,8 +153,8 @@ function M.sections(ctx, opts)
         memory = "You have persistent local memory for this workspace (mem.bin). " ..
             "A <memory> message may be inserted with entries retrieved for the current request; " ..
             "it can be stale, so use it only when relevant. The prompt keeps only recent turns; " ..
-            "older turns live in memory. Call recall(query, limit) for more, and remember(...) " ..
-            "to persist durable facts.",
+            "older turns live in memory. To read them in order use history(limit, offset, role); " ..
+            "recall(query) is scored keyword hits, not a timeline. remember(...) persists durable facts.",
         project_context = project and string.format(
             "Project-specific instructions from %s:\n<project_instructions path=\"%s\">\n%s\n</project_instructions>",
             project.path, project.path, project.content) or "",
@@ -321,12 +321,18 @@ function M.memory_block(items, opts)
             "(they may be stale):",
         }
     end
+    -- 尾部提示：原先写的是「Call recall(query, limit) if you need more older
+    -- context.」——它把「更早的上下文」这个需求无条件指向 recall，而 recall 是
+    -- 关键词打分、无时序、被截断，给不出顺序；模型因此拿它翻历史（用户原话
+    -- 「老子给你的提示词是什么」被 recall 当事实检索，返回旧 turn 的答案当现行
+    -- 事实）。顺序需求一律指向 history。
+    local HINT = "Need earlier context in order? Use history(limit, offset, role); "
+        .. "recall(query) is scored keyword hits, not a timeline."
     -- 前言整段都要计入预算：只减掉两行会让块体溢出 max_chars 一个前言的量。
-    -- 尾部两行（recall 提示 + 闭合标签）先扣，条目才不会被挤到标签外。
+    -- 尾部两行（history/recall 提示 + 闭合标签）先扣，条目才不会被挤到标签外。
     local used = 0
     for _, l in ipairs(lines) do used = used + #l + 1 end
-    local tail = #"Call recall(query, limit) if you need more older context." + 1
-        + #"</retrieved_memory>" + 1
+    local tail = #HINT + 1 + #"</retrieved_memory>" + 1
     used = used + tail
     for _, it in ipairs(items) do
         local text = tostring(it.text or ""):gsub("%s+", " ")
@@ -339,7 +345,7 @@ function M.memory_block(items, opts)
         lines[#lines + 1] = line
         used = used + #line + 1
     end
-    lines[#lines + 1] = "Call recall(query, limit) if you need more older context."
+    lines[#lines + 1] = HINT
     lines[#lines + 1] = "</retrieved_memory>"
     return table.concat(lines, "\n")
 end

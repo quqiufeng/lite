@@ -596,9 +596,12 @@ function M:schemas()
             type = "function",
             ["function"] = {
                 name = "recall",
-                description = "查记忆：按关键词召回 ONE specific missing fact。结果是打分排序的无时序"
-                    .. "碎片，所以只用在「窗口里确实没有、又非查不可」的一句事实（用户说 上次/之前、"
-                    .. "核对旧结论）。要「之前按什么顺序发生了什么」用 history，别用这个翻历史。"
+                description = "查记忆：关键词打分召回，无时序、按分数排序、结果被截断。"
+                    .. "【和 history 二选一】要一句孤立的事实/已定结论 → 用它；"
+                    .. "要顺序、要连续脉络、要「我上一条说了什么 / 之后又说了什么」→ 用 history。"
+                    .. "它答不了「按什么顺序发生」——返回的碎片里没有时间先后。"
+                    .. "典型用法：用户说 上次/之前 提到的那条具体结论、核对一条旧结论。"
+                    .. "turn 条目形如「问 => 答」，那是**当时的回答**，不是现行事实，可能早已过期。"
                     .. "kind 收窄层级（fact/epoch/working/turn/user）：已定结论用 fact。",
                 parameters = {
                     type = "object",
@@ -622,7 +625,10 @@ function M:schemas()
             ["function"] = {
                 name = "history",
                 description = "按顺序读原始对话（不是搜索）：默认最近 limit 条，offset 往前翻，role 过滤 "
-                    .. "user/assistant/tool。要 review 进度、找回顺序用这个；要一句孤立事实用 recall。",
+                    .. "user/assistant/tool。【和 recall 二选一】要顺序、要脉络、要「用户最初的原话是什么」"
+                    .. "「我上一条说了什么」→ 用它（条目自带时间戳，能看出先后）；"
+                    .. "只要一句打完分的事实/结论 → 用 recall。"
+                    .. "翻更早的上下文、核对旧答话、review 进度，默认都是它。",
                 parameters = {
                     type = "object",
                     properties = {
