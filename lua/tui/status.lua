@@ -78,7 +78,9 @@ function M.render(screen, y, w, ctx, info)
     end
     -- 微信模式：常驻轮询开着就常亮 WX，别让人猜「手机发的那句到底有没有人接」。
     local wx = info.wx and " WX" or ""
-    local right = mem .. cache .. ctxpct .. todo .. queued .. recall .. wx
+    -- `#wait`：状态栏直接写还剩几秒，不用回头翻那条 system 行。
+    local wait = type(info.wait) == "number" and string.format(" wait:%ds", info.wait) or ""
+    local right = mem .. cache .. ctxpct .. todo .. queued .. recall .. wx .. wait
         .. " · " .. status .. " "
     local lw, rw = utf8.width_str(left), utf8.width_str(right)
     if lw + rw + 1 > w then

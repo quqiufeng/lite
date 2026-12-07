@@ -65,6 +65,10 @@ MUST NOT：`python`/`sed -i` 改仓库文件（用 `edit`/`write`）；Chrome/We
   `bash` 去 kill 轮询进程。两条入口共用 `lua/tui/loop.lua:close_modes`，名字表 `lua/core/modes.lua`；
   无 TUI（`--once`/serve）时工具直说关不了。**`modes` 只管关，没有 `result`/`note`**：
   要不要收工由模型自己判断，不靠谁记账。
+- **`#wait [秒] [那句话]` = 用户侧的 wait**（`lua/tui/waitcmd.lua`）：同样在 `submit()` 先拦，
+  但既不发模型也不起进程，只记一个到期时间；到点把那句当**用户消息**交回自己（`[#wait] 已等
+  Ns 醒来…`，busy 时进 queue 不打断），状态栏 `wait:Ns`，Esc/Ctrl+C 取消，退出即消失。秒数夹取
+  与回显复用 `core/tools.lua:wait_sec`/`wait_result(...,"#wait")`，别在 TUI 里另写一套。
 - **HTML→PNG 三件套**走 `build/liblite_html.so`，与 `liblitehtml.so.0`/`libgumbo.so.0` 同目录靠 `$ORIGIN`：
   源码树要 `/opt/litehtml` 才能**编**，安装版不必也能**跑**；缺库别误读成「liblite_html 没编译」。
 - 工具输出 ≤32KB 头尾双端裁；`read` 文本限 workspace，图片可读 `$TMPDIR:/tmp:/var/tmp`，多文件用

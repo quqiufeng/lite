@@ -624,6 +624,34 @@ do
     -- 同步通道真等一次（1s，别在回归里睡 300s）
     local woke = t:execute("wait", { sleep = 1, task = "t", prompt = "p" })
     check(woke:find("已等 1s", 1, true) ~= nil, "wait sync path sleeps and echoes")
+    -- 唤醒文案的 tag 只换标签形状不变：`wait` 是工具结果，`#wait` 是用户消息
+    check(t:wait_result(1, { task = "t", prompt = "p" }, false, "#wait")
+        :find("[#wait] 已等 1s", 1, true) ~= nil, "wait result tags user-side wake")
+
+    -- 用户侧 `#wait`（tui/waitcmd.lua）：跟 wait 工具同一套秒数与回显，只是发起点是人。
+    local WaitCmd = require("tui.waitcmd")
+    local bare = WaitCmd.parse("#wait")
+    check(bare and bare.sec == Tools.WAIT_SEC, "#wait defaults to LITE_WAIT_SEC")
+    check(bare and bare.task ~= "" and bare.prompt ~= "",
+        "#wait bare still hands back a doable line")
+    local w2 = WaitCmd.parse("#wait 120 构建应该好了")
+    check(w2 and w2.sec == 120, "#wait reads explicit seconds")
+    check(w2 and w2.prompt == "构建应该好了", "#wait carries the note as the wake prompt")
+    check(WaitCmd.parse("＃wait 5").sec == 5, "#wait accepts fullwidth hash")
+    check(WaitCmd.parse("#wait " .. (Tools.WAIT_MAX + 1)).clamped == true,
+        "#wait clamps to LITE_WAIT_MAX and says so")
+    check(WaitCmd.parse("#wait 0").sec == 1, "#wait floors at 1s")
+    check(WaitCmd.parse("#wait abc").sec == Tools.WAIT_SEC, "#wait ignores a non-numeric first word")
+    check(WaitCmd.parse("#waiting 5") == nil, "#wait needs a word boundary")
+    check(WaitCmd.parse("#等 5") == nil, "#wait is the only spelling")
+    check(WaitCmd.parse("wait 5") == nil, "#wait needs the hash")
+    check(WaitCmd.parse("请 #wait 5") == nil, "#wait only at line start")
+    check(WaitCmd.parse("") == nil and WaitCmd.parse(nil) == nil, "#wait rejects junk")
+    local spec5 = WaitCmd.parse("#wait 5")
+    spec5.deadline = os.time() + 5
+    local left = WaitCmd.remain(spec5)
+    check(left and left <= 5 and left >= 4, "#wait status bar counts down")
+    check(WaitCmd.remain(nil) == nil, "#wait shows nothing when idle")
 
     local okw = t:execute("write", { path = "a.txt", content = "hello\nworld\n" })
     check(okw:find("wrote", 1, true) ~= nil, "tools write")

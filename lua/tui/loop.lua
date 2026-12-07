@@ -15,6 +15,7 @@ local Complete = require("tui.complete")
 local SessionView = require("tui.session_view")
 local WxMode = require("tui.wxmode")
 local ModeCmd = require("tui.modecmd")
+local WaitCmd = require("tui.waitcmd")
 local Modes = require("core.modes")
 local Session = require("core.session")
 local Reload = require("core.reload")
@@ -116,6 +117,9 @@ function M.run(ctx, agent, memory, opts)
     local active_proc
     local session_view
     local todo_items = ctx.session.todos or {}
+    -- 用户侧的 `#wait`（tui/waitcmd.lua）：只有到期时间，没有子进程——所以退出/重启
+    -- 就自然消失，不像微信守护那样在进程外留着东西。
+    local pending_wait
     local last_tool_diff
     local current_tool
     local draw
@@ -552,6 +556,17 @@ function M.run(ctx, agent, memory, opts)
     -- 那是「到点自问自答」的残留，唯一消费者就是监工，留着只会让模型对着空气报结论。
     -- 要不要收工，模型自己判断（该调 shutdown 就调，该继续干就继续干），不需要谁来记账。
 
+    -- 收掉用户侧 `#wait`：只清状态 + 说一句。它没有子进程可杀，也不会碰正在跑的一轮
+    -- （那是 cancel() 的活）——两者别混：中断一轮 ≠ 取消一个闹钟。
+    local function cancel_wait(source)
+        local w = pending_wait
+        pending_wait = nil
+        local left = w and WaitCmd.remain(w) or 0
+        transcript:add("info", string.format("已取消 #wait（原本还要等 %ds，%s）",
+            left, source or "Esc"))
+        if draw then draw() end
+    end
+
     -- 此刻开着哪些模式。prompt.runtime_block 每轮把它写进上下文（「开着什么 + 拿什么关」），
     -- 否则模型只知道清单里有 modes 工具，不知道现在该不该用——表现是关早了，或者开着一直不管。
     -- 只读内存开关：wxmode:running() 要读盘 + `kill -0`（fork 子进程），放每轮请求路径上太贵，
@@ -570,6 +585,22 @@ function M.run(ctx, agent, memory, opts)
         if ModeCmd.bare(text) then
             composer:clear()
             close_modes(nil)
+            return
+        end
+        -- 用户侧的 `#wait`：和 wait 工具同一套秒数/回显（tui/waitcmd.lua），区别只是发起点
+        -- 是人。**不能当普通聊天发出去**——模型只会回一句「好的我等着」，然后这一轮就结束，
+        -- 谁也不在等。这里只记一个到期时间，到点把话当成一条用户消息交回来。
+        local wspec = WaitCmd.parse(text)
+        if wspec then
+            composer:clear()
+            local prev = pending_wait
+            wspec.deadline = os.time() + wspec.sec
+            pending_wait = wspec
+            transcript:add("system", string.format(
+                "%s#wait：%ds 后接着干（%s 醒来，Esc / Ctrl+C 取消）",
+                prev and ("（替换掉上一个还差 " .. tostring(WaitCmd.remain(prev)) .. "s 的）") or "",
+                wspec.sec, os.date("%H:%M:%S", wspec.deadline)))
+            if draw then draw() end
             return
         end
         local vcmd = vmod().command(text)
@@ -838,6 +869,10 @@ function M.run(ctx, agent, memory, opts)
                     transcript:add("info", "再按一次 Esc 终止当前回复")
                     if draw then draw() end
                 end
+            elseif pending_wait then
+                -- 空闲时 Esc 先收闹钟，再谈退出：`#wait` 没有「一轮」可中断，
+                -- 单按一下就取消（不用像中断回复那样按两下）。
+                cancel_wait("Esc")
             elseif esc_quit then
                 -- LITE_ESC_QUIT=1：电视端在 VT 上裸跑时没有 Ctrl+D 可敲，把遥控「返回」
                 -- （ESC）当退出键。只在空闲 + 输入框为空时生效，挑候选/清输入都不误退。
@@ -859,6 +894,9 @@ function M.run(ctx, agent, memory, opts)
                     cancel()
                 elseif not composer:is_empty() then
                     composer:clear()
+                elseif pending_wait then
+                    -- 输入框空着：先收闹钟，再按一次才是退出。
+                    cancel_wait("Ctrl+C")
                 else
                     quitting = true
                 end
@@ -955,6 +993,8 @@ function M.run(ctx, agent, memory, opts)
                 todos = todo_items,
                 queue = #queue,
                 wx = wxmode.on,
+                -- `#wait` 的倒计时：闹钟挂在那儿而界面不说，人就以为按下去丢了。
+                wait = WaitCmd.remain(pending_wait),
                 spinner = busy and SPINNER[spinner_i + 1] or nil,
                 status = current_tool and ("tool:" .. current_tool) or nil,
             })
@@ -1076,11 +1116,35 @@ function M.run(ctx, agent, memory, opts)
             if #got > 0 then draw() end
         end
 
+        -- `#wait` 到点：把 wake 文案当成一条**用户消息**交回去（等于人手打了一句）。
+        -- busy 时走 queue，和排队消息同一条路，不打断正在跑的一轮；叫醒不是抢占。
+        if pending_wait and os.time() >= pending_wait.deadline then
+            local w = pending_wait
+            pending_wait = nil
+            local text
+            if agent.tools and agent.tools.wait_result then
+                text = agent.tools:wait_result(w.sec, w, w.clamped, "#wait")
+            else
+                text = string.format("[#wait] 已等 %ds 醒来。任务：%s\n现在：%s",
+                    w.sec, w.task, w.prompt)
+            end
+            if busy then
+                local block = transcript:add("queued", text)
+                queue[#queue + 1] = { text = text, block = block }
+                transcript:reset_scroll()
+            else
+                start_prompt(text)
+            end
+            if draw then draw() end
+        end
+
         if memory then memory:tick() end
 
         -- 两条定时注入的路都删了（监控：到点自问自答 + 扫正文判完成；监工：空闲就补发
         -- 一句「继续」）。它们共同的毛病是把节奏从人手里拿走——轮次被注入器推着走，
         -- 模型只在数拍子。现在节奏由你按回车决定，人不在就没人催。
+        -- 上面那段 `#wait` 不算例外：闹钟是人敲的，到点也只交回人写的那句话，
+        -- 外层既不判断完成、也不替模型决定要不要再来一片。
 
         -- reboot/shutdown 工具在上一轮置的标记：等这轮（含排队消息）收完尾再动，
         -- 否则排队里那句会丢。exit 优先——说了退出就不再换进程。
@@ -1106,6 +1170,9 @@ function M.run(ctx, agent, memory, opts)
     end
 
     if active_proc then active_proc:cancel() end
+    -- `#wait` 只是内存里的到期时间，进程走就没了——不用杀、也不落盘（重开不该自己
+    -- 蹦出一条「已等 300s 醒来」，那会像没人按就自己跑起来）。
+    pending_wait = nil
     -- 微信守护进程与语音采集循环都活在进程外：本进程退出（quit/shutdown/Ctrl+D）
     -- 不会带走它们——守护进程会继续轮询、语音循环会继续握着麦克风。开着就在这儿
     -- 收掉，别只关开关（两个都要收，别只顾微信）。

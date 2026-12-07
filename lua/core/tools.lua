@@ -756,11 +756,14 @@ function M.wait_sec(v)
     return math.floor(n), clamped
 end
 
-function M:wait_result(sec, args, clamped)
+-- tag 区分发起点：`wait`（模型自己调的，醒来是工具结果）/ `#wait`（人敲的，醒来是
+-- 用户消息）。**形状完全相同**——同形态换的是「谁在等」，不是两套回显。
+function M:wait_result(sec, args, clamped, tag)
+    local label = tag or "wait"
     local task = tostring(args.task or "")
     local prompt = tostring(args.prompt or "")
     local lines = {
-        string.format("[wait] 已等 %ds 醒来。任务：%s", sec, task),
+        string.format("[%s] 已等 %ds 醒来。任务：%s", label, sec, task),
         "现在：" .. prompt,
     }
     if clamped then
