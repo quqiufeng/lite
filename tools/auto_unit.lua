@@ -603,6 +603,28 @@ do
     local encoded_schemas = require("cjson").encode(t:schemas())
     check(not encoded_schemas:find('"required":{}', 1, true),
         "tool schemas omit empty required objects")
+    -- wait：sleep 归一化（缺省/夹上限/下限）+ 醒来的回显 + 参数缺失报错
+    check(select(1, t.wait_sec(nil)) == Tools.WAIT_SEC, "wait sec defaults")
+    local clamped_sec, was_clamped = t.wait_sec(Tools.WAIT_MAX + 1)
+    check(clamped_sec == Tools.WAIT_MAX and was_clamped == true,
+        "wait sec clamps to max and says so")
+    local low_sec, low_clamped = t.wait_sec(0)
+    check(low_sec == 1 and low_clamped == true, "wait sec floors at 1")
+    check(select(1, t.wait_sec("abc")) == Tools.WAIT_SEC, "wait sec ignores junk")
+    local wres = t:wait_result(300, { task = "检查构建", prompt = "没完就再 wait" }, false)
+    check(wres:find("已等 300s", 1, true) ~= nil, "wait result reports elapsed")
+    check(wres:find("检查构建", 1, true) ~= nil, "wait result echoes task")
+    check(wres:find("没完就再 wait", 1, true) ~= nil, "wait result echoes prompt")
+    check(t:wait_result(600, { task = "x", prompt = "y", sleep = 9999 }, true)
+        :find("被夹到上限", 1, true) ~= nil, "wait result explains clamping")
+    check(t:execute("wait", { prompt = "p" }):find("error: wait needs task", 1, true) ~= nil,
+        "wait rejects missing task")
+    check(t:execute("wait", { task = "t" }):find("error: wait needs prompt", 1, true) ~= nil,
+        "wait rejects missing prompt")
+    -- 同步通道真等一次（1s，别在回归里睡 300s）
+    local woke = t:execute("wait", { sleep = 1, task = "t", prompt = "p" })
+    check(woke:find("已等 1s", 1, true) ~= nil, "wait sync path sleeps and echoes")
+
     local okw = t:execute("write", { path = "a.txt", content = "hello\nworld\n" })
     check(okw:find("wrote", 1, true) ~= nil, "tools write")
     -- append=true：长文档分段落盘（第一次 write，之后 append）
@@ -3336,6 +3358,56 @@ do
     check(ok and y and y.kind == "proc", "agent proc yield")
     local ok2, y2 = coroutine.resume(co, "async-output")
     check(ok2 and coroutine.status(co) == "dead" and y2 == "done", "agent proc resume")
+end
+
+-- agent wait：走异步 proc 通道（同步死等会冻住 TUI），醒来的返回值带任务/提示词
+do
+    local Context = require("context")
+    local Agent = require("core.agent")
+    local ctx = Context.new({ cwd = "/tmp", max_turns = 2 })
+    local calls = 0
+    local provider = {
+        stream_async = function(msgs)
+            calls = calls + 1
+            if calls == 1 then
+                return {
+                    role = "assistant", content = "",
+                    tool_calls = { { id = "c1", type = "function",
+                        ["function"] = { name = "wait",
+                            arguments = '{"sleep":5,"task":"盯构建","prompt":"看日志"}' } } },
+                }
+            end
+            return { role = "assistant", content = "done" }
+        end,
+    }
+    local got_sec = nil
+    local tools = {
+        schemas = function() return {} end,
+        execute = function() error("wait must use start_wait, not execute") end,
+        start_wait = function(_, args)
+            got_sec = args.sleep
+            return { wait_sec = args.sleep }
+        end,
+        wait_result = function(_, sec, args)
+            return string.format("waited %ds task=%s prompt=%s", sec, args.task, args.prompt)
+        end,
+    }
+    local session = { append = function() end }
+    local agent = Agent.new(ctx, provider, tools, session)
+    local co = agent:run_async("hi")
+    local ok, y = coroutine.resume(co)
+    check(ok and y and y.kind == "proc", "agent wait yields proc (not blocking)")
+    check(got_sec == 5, "agent wait passes sleep to start_wait")
+    local ok2, y2 = coroutine.resume(co, "")
+    check(ok2 and coroutine.status(co) == "dead" and y2 == "done", "agent wait resumes")
+    local last = ctx.session and ctx.session.messages
+    local saw = false
+    if last then
+        for _, m in ipairs(last) do
+            if tostring(m.content or ""):find("waited 5s task=盯构建", 1, true) then saw = true end
+        end
+    end
+    check(saw, "agent wait result reaches the model with task/prompt")
 end
 
 -- agent image attachment message

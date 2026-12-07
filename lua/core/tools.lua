@@ -371,6 +371,29 @@ function M:schemas()
         {
             type = "function",
             ["function"] = {
+                name = "wait",
+                description = "在当前上下文里等一段时间，醒来后把任务描述和提示词交回给自己，"
+                    .. "据此自己判断监视的任务完成没完成、要不要再 wait——这就是「盯住一个长任务"
+                    .. "直到结束」的全部机制，不要用 bash sleep（bash 工具 120s 硬超时）。"
+                    .. "等待是真阻塞（不占 turn、不冻界面、Esc/Ctrl+C 可中断）。"
+                    .. "完成就别再 wait，直接汇报；没完成就再调一次，判据由 prompt 自己定。",
+                parameters = {
+                    type = "object",
+                    properties = {
+                        sleep = { type = "integer",
+                            description = "等多少秒，默认 300，上限 600" },
+                        task = { type = "string",
+                            description = "在监视什么任务（每片原样回显，防多片之后忘了在等什么）" },
+                        prompt = { type = "string",
+                            description = "醒来后给自己看的话：查什么、看到什么算完成、没完成怎么办" },
+                    },
+                    required = { "task", "prompt" },
+                },
+            },
+        },
+        {
+            type = "function",
+            ["function"] = {
                 name = "lua",
                 description = "Run a Lua snippet out-of-process (tools/lua.sh -e, 30s timeout). "
                     .. "The snippet sees `args` (JSON `input`, if given) and can return a value "
@@ -706,6 +729,66 @@ function M.exit_note(rc)
     if rc == 126 then return "\n[exit 126: cannot execute (permission denied)]" end
     if rc == 127 then return "\n[exit 127: command not found]" end
     return "\n[exit " .. tostring(rc) .. "]"
+end
+
+-- wait：在当前上下文里等一段，醒来把 task/prompt 交回自己。
+--
+-- 为什么不是 `bash sleep 300`：bash 工具是 `timeout 120` 硬超时（见 M:bash），
+-- 300 直接被 exit 124 杀掉；而且它只回一段空输出，等完了上下文里没有任何
+-- 「我在盯什么」的痕迹。这里两件事都补上：时长可到 LITE_WAIT_MAX，醒来的
+-- 返回值自带任务描述与下一步提示词。
+--
+-- 也**不设判据**：完成没完成由模型照着 prompt 自己看（这是 aa43afe 删掉
+-- monitor 之后唯一值得留的部分——判断在模型手里，外层不猜、不记账、不注入）。
+-- 等多久、要不要再来一片，全部由模型的下一轮决定；Esc 随时中断。
+M.WAIT_SEC = tonumber(os.getenv("LITE_WAIT_SEC") or "") or 300
+M.WAIT_MAX = tonumber(os.getenv("LITE_WAIT_MAX") or "") or 600
+
+-- 归一化 sleep：缺省 WAIT_SEC，夹到 [1, WAIT_MAX]，第二个返回值说明有没有被夹
+-- （夹了必须说出来，否则模型以为自己等了 9999 秒）。
+function M.wait_sec(v)
+    local want = tonumber(v)
+    local clamped = false
+    local n = want
+    if not n then n = M.WAIT_SEC end
+    if n > M.WAIT_MAX then n, clamped = M.WAIT_MAX, true end
+    if n < 1 then n, clamped = 1, want ~= nil and want < 1 end
+    return math.floor(n), clamped
+end
+
+function M:wait_result(sec, args, clamped)
+    local task = tostring(args.task or "")
+    local prompt = tostring(args.prompt or "")
+    local lines = {
+        string.format("[wait] 已等 %ds 醒来。任务：%s", sec, task),
+        "现在：" .. prompt,
+    }
+    if clamped then
+        lines[#lines + 1] = string.format(
+            "（请求的 sleep=%s 被夹到上限 %ds，LITE_WAIT_MAX 可改）",
+            tostring(args.sleep), M.WAIT_MAX)
+    end
+    return table.concat(lines, "\n")
+end
+
+-- 异步通道：agent 在协程里 yield{kind="proc"}，loop 的 poll 推进，Esc 走 proc:cancel()。
+function M:start_wait(args)
+    if tostring(args.task or "") == "" then return nil, "wait needs task" end
+    if tostring(args.prompt or "") == "" then return nil, "wait needs prompt" end
+    local sec = M.wait_sec(args.sleep)
+    local proc, err = Proc.new("sleep " .. tostring(sec), { timeout = sec + 60 })
+    if not proc then return nil, err end
+    proc.wait_sec = sec
+    return proc
+end
+
+-- 同步通道（--once / serve / 无 TUI）：真阻塞，语义与异步一致。
+function M:wait(args)
+    if tostring(args.task or "") == "" then return "error: wait needs task" end
+    if tostring(args.prompt or "") == "" then return "error: wait needs prompt" end
+    local sec, clamped = M.wait_sec(args.sleep)
+    os.execute("sleep " .. tostring(sec))
+    return self:wait_result(sec, args, clamped)
 end
 
 function M:bash(command)
@@ -1995,6 +2078,8 @@ function M:execute(name, args)
     local ok, out = pcall(function()
         if name == "bash" then
             return self:bash(args.command or "")
+        elseif name == "wait" then
+            return self:wait(args)
         elseif name == "web" then
             return self:web(args.url, args.max_chars)
         elseif name == "lua" then

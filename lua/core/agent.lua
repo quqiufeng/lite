@@ -1449,6 +1449,19 @@ function M:_loop(text, stream)
                         local out = coroutine.yield({ kind = "proc", proc = proc })
                         return tostring(out or "")
                     end
+                    -- wait 必须走异步 proc：同步死等会冻住 TUI（状态栏不动、
+                    -- Esc 排队），而 bash 工具那条路是 timeout 120 硬超时。
+                    if self.async and name == "wait" and self.tools.start_wait then
+                        local proc, perr = self.tools:start_wait(args)
+                        if not proc then return "error: " .. tostring(perr) end
+                        local out = coroutine.yield({ kind = "proc", proc = proc })
+                        -- 被 Esc 打断时 exit_code=130：如实说没等满，别报「已等 300s」。
+                        if proc.exit_code == 130 then
+                            return "[wait] 已被中断（Esc），本片没等到点。任务：" ..
+                                tostring(args.task or "")
+                        end
+                        return self.tools:wait_result(proc.wait_sec, args, false)
+                    end
                     return self.tools:execute(name, args)
                 end
 
