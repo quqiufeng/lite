@@ -37,11 +37,25 @@ function M.parse(text)
     if rest ~= "" and not rest:match("^%s") then return nil end
     rest = trim(rest)
 
+    -- 认**带符号**的数字：`#wait -3` 要夹到 1s 并说出来，不能被当成「等默认 300s、
+    -- 任务是 -3」——那才是静默失效。顺手吃掉 `30s` / `30秒` 这种写法。
     local want, note
-    local num = rest:match("^(%d+)")
+    local num = rest:match("^(%-?%d+)")
     if num then
         want = tonumber(num)
-        note = trim(rest:sub(#num + 1))
+        local tail = rest:sub(#num + 1)
+        tail = tail:sub(#tail:match("^(%s*)") + 1)
+        if tail:sub(1, 3) == "秒" then
+            tail = tail:sub(4)
+        else
+            -- ASCII 的 s 只在整词时当单位，免得把 `30 start` 的 start 吃掉。
+            local c2 = tail:sub(2, 2)
+            if (tail:sub(1, 1) == "s" or tail:sub(1, 1) == "S")
+                and (c2 == "" or c2:match("%s")) then
+                tail = tail:sub(2)
+            end
+        end
+        note = trim(tail)
     else
         note = rest
     end

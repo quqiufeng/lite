@@ -386,9 +386,12 @@ function M:schemas()
             type = "function",
             ["function"] = {
                 name = "wait",
-                description = "在当前上下文里等一段时间，醒来后把任务描述和提示词交回给自己，"
-                    .. "据此自己判断监视的任务完成没完成、要不要再 wait——这就是「盯住一个长任务"
-                    .. "直到结束」的全部机制，不要用 bash sleep（bash 工具 120s 硬超时）。"
+                description = "等一件现在还没好的事，醒来把任务描述和提示词交回给自己，"
+                    .. "据此自己判断完成没完成、要不要再 wait——这就是「盯住一个长任务直到结束」"
+                    .. "的全部机制，不要用 bash sleep（bash 工具 120s 硬超时）。"
+                    .. "用它不需要用户开口：跑几分钟的编译/测试/转码、background 起的长活、"
+                    .. "盯 serve 日志或远端机器、等某个文件/端口出现，都先 bash 看现状，没好就 wait 一片。"
+                    .. "判据：后面还有一步要看/要做、只是现在还没结果；跑完就没有下一步的直接前台跑完。"
                     .. "等待是真阻塞（不占 turn、不冻界面、Esc/Ctrl+C 可中断）。"
                     .. "完成就别再 wait，直接汇报；没完成就再调一次，判据由 prompt 自己定。",
                 parameters = {
@@ -789,9 +792,17 @@ function M:wait_result(sec, args, clamped, tag)
         "现在：" .. prompt,
     }
     if clamped then
-        lines[#lines + 1] = string.format(
-            "（请求的 sleep=%s 被夹到上限 %ds，LITE_WAIT_MAX 可改）",
-            tostring(args.sleep), M.WAIT_MAX)
+        -- 报的必须是**真被夹的那一头**：工具给 args.sleep、`#wait` 给 args.want；
+        -- 只读 sleep 会把 `#wait 0`/`#wait 9999` 一律说成「夹到上限 600s」（三个数全错）。
+        local want = tonumber(args.sleep or args.want)
+        if want and want < sec then
+            lines[#lines + 1] = string.format(
+                "（请求的 sleep=%s 太小，按下限 %ds 等）", tostring(want), sec)
+        else
+            lines[#lines + 1] = string.format(
+                "（请求的 sleep=%s 被夹到上限 %ds，LITE_WAIT_MAX 可改）",
+                tostring(args.sleep or args.want or "?"), sec)
+        end
     end
     return table.concat(lines, "\n")
 end

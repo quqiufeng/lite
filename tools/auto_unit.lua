@@ -641,6 +641,19 @@ do
     check(WaitCmd.parse("#wait " .. (Tools.WAIT_MAX + 1)).clamped == true,
         "#wait clamps to LITE_WAIT_MAX and says so")
     check(WaitCmd.parse("#wait 0").sec == 1, "#wait floors at 1s")
+    -- 负数也得进夹取：当成正文就是「等默认 300s、任务是 -3」的静默失效
+    local neg = WaitCmd.parse("#wait -3 看编译")
+    check(neg and neg.sec == 1 and neg.clamped == true and neg.task == "看编译",
+        "#wait treats a signed number as seconds")
+    -- 夹取回显说的是真被夹的那一头（工具用 args.sleep、`#wait` 用 args.want）
+    check(t:wait_result(1, { task = "t", prompt = "p", want = 0 }, true, "#wait")
+        :find("按下限", 1, true) ~= nil, "wait result explains floor clamping")
+    check(t:wait_result(600, { task = "t", prompt = "p" }, true, "#wait")
+        :find("被夹到上限 600s", 1, true) ~= nil, "wait result explains ceiling without args.sleep")
+    -- 单位后缀：`30s` / `30 秒` 都不吃正文
+    check(WaitCmd.parse("#wait 30s 好了").task == "好了", "#wait accepts the s suffix")
+    check(WaitCmd.parse("#wait 30 秒后看").sec == 30, "#wait accepts the 秒 suffix")
+    check(WaitCmd.parse("#wait 30 start").task == "start", "#wait keeps words starting with s")
     check(WaitCmd.parse("#wait abc").sec == Tools.WAIT_SEC, "#wait ignores a non-numeric first word")
     check(WaitCmd.parse("#waiting 5") == nil, "#wait needs a word boundary")
     check(WaitCmd.parse("#等 5") == nil, "#wait is the only spelling")
@@ -3378,6 +3391,8 @@ do
         schemas = function() return {} end,
         execute = function() error("should use start_bash") end,
         start_bash = function(_, command) return { command = command } end,
+        -- agent 用它判 background：给了它才说明「这条 bash 该 yield proc」
+        flag = require("core.tools").flag,
     }
     local session = { append = function() end }
     local agent = Agent.new(ctx, provider, tools, session)
@@ -3386,6 +3401,45 @@ do
     check(ok and y and y.kind == "proc", "agent proc yield")
     local ok2, y2 = coroutine.resume(co, "async-output")
     check(ok2 and coroutine.status(co) == "dead" and y2 == "done", "agent proc resume")
+end
+
+-- agent bash background：不 yield proc，直接走 execute 同步拿回 pid/log
+do
+    local Context = require("context")
+    local Agent = require("core.agent")
+    local Tools = require("core.tools")
+    local ctx = Context.new({ cwd = "/tmp", max_turns = 2 })
+    local calls = 0
+    local provider = {
+        stream_async = function()
+            calls = calls + 1
+            if calls == 1 then
+                return {
+                    role = "assistant", content = "",
+                    tool_calls = { { id = "c1", type = "function",
+                        ["function"] = { name = "bash",
+                            arguments = '{"command":"make","background":true}' } } },
+                }
+            end
+            return { role = "assistant", content = "done" }
+        end,
+    }
+    local got
+    local tools = {
+        schemas = function() return {} end,
+        flag = Tools.flag,
+        start_bash = function() error("background must not yield a proc") end,
+        execute = function(_, name, args) got = args; return "bg-started" end,
+        -- before_tool/after_tool 钩子探测
+        has_hooks = function() return false end,
+        before_tool = function() return nil end,
+        after_tool = function() return nil end,
+    }
+    local agent = Agent.new(ctx, provider, tools, { append = function() end })
+    local co = agent:run_async("hi")
+    local ok, y = coroutine.resume(co)
+    check(ok and y and y.kind ~= "proc", "agent bash background does not yield proc")
+    check(got ~= nil and Tools.flag(got.background), "agent bash background reaches execute")
 end
 
 -- agent wait：走异步 proc 通道（同步死等会冻住 TUI），醒来的返回值带任务/提示词
@@ -5203,8 +5257,36 @@ do
 
     check(Tools.exit_note(0) == "" and Tools.exit_note(nil) == "", "exit note zero")
     check(Tools.exit_note(124):find("timed out", 1, true) ~= nil, "exit note 124")
+    check(Tools.exit_note(124, 3600):find("(3600s)", 1, true) ~= nil,
+        "exit note 124 names the real budget")
     check(Tools.exit_note(127):find("command not found", 1, true) ~= nil, "exit note 127")
     check(Tools.exit_note(3) == "\n[exit 3]", "exit note other")
+
+    -- background：模型把布尔写成字符串也要认，只认 == true 会静默退回前台
+    check(Tools.flag(true) and Tools.flag("true") and Tools.flag("1") and Tools.flag(1),
+        "tools flag truthy")
+    check(not Tools.flag(false) and not Tools.flag(nil) and not Tools.flag("false"),
+        "tools flag falsy")
+
+    -- background：立刻返回 pid + log + rc，命令在调用返回后继续跑
+    local bg = t:execute("bash", { command = "echo bg-hi; exit 7", background = "true" })
+    check(bg:find("background job started", 1, true) ~= nil, "bash background started")
+    local bglog, bgrc = bg:match("log: (%S+)"), bg:match("exit code: (%S+)")
+    check(bglog ~= nil and bgrc ~= nil, "bash background reports log/rc paths")
+    local code
+    for _ = 1, 50 do
+        local f = io.open(bgrc, "rb")
+        if f then code = (f:read("*l") or ""):match("%-?%d+"); f:close() end
+        if code then break end
+        os.execute("sleep 0.1")
+    end
+    check(code == "7", "bash background writes exit code: " .. tostring(code))
+    local bf = io.open(bglog, "rb")
+    local btxt = bf and (bf:read("*a") or "") or ""
+    if bf then bf:close() end
+    check(btxt:find("bg-hi", 1, true) ~= nil, "bash background logs output")
+    check(t:execute("bash", { command = "", background = true })
+        :find("background needs command", 1, true) ~= nil, "bash background needs command")
 
     local out = t:execute("bash", { command = "exit 3" })
     check(out:find("[exit 3]", 1, true) ~= nil, "bash reports exit code")

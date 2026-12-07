@@ -65,10 +65,15 @@ MUST NOT：`python`/`sed -i` 改仓库文件（用 `edit`/`write`）；Chrome/We
   `bash` 去 kill 轮询进程。两条入口共用 `lua/tui/loop.lua:close_modes`，名字表 `lua/core/modes.lua`；
   无 TUI（`--once`/serve）时工具直说关不了。**`modes` 只管关，没有 `result`/`note`**：
   要不要收工由模型自己判断，不靠谁记账。
-- **`#wait [秒] [那句话]` = 用户侧的 wait**（`lua/tui/waitcmd.lua`）：同样在 `submit()` 先拦，
-  但既不发模型也不起进程，只记一个到期时间；到点把那句当**用户消息**交回自己（`[#wait] 已等
-  Ns 醒来…`，busy 时进 queue 不打断），状态栏 `wait:Ns`，Esc/Ctrl+C 取消，退出即消失。秒数夹取
-  与回显复用 `core/tools.lua:wait_sec`/`wait_result(...,"#wait")`，别在 TUI 里另写一套。
+- **等一件现在还没好的东西 = `wait` 工具，不是 `bash sleep`**（真阻塞、不占 turn、Esc/Ctrl+C 中断；
+  默认 300s、上限 `LITE_WAIT_MAX` 600s，夹了会说出来）。**用它不必等人敲命令**：跑几分钟的编译/测试/
+  转码、`background=true` 起的长活、盯 serve 日志或远端盒子（ssh/`sdb` 轮询）、等文件/端口出现——先
+  `bash` 看现状，没好就 `wait` 一片，醒来接着看，好了一句话收工。判据：**后面还有一步要看/要做、只是
+  现在还没结果**；跑完就没有下一步的，前台一次跑完更省（别拿它当 sleep）。`task` 写清在等什么（每片
+  回显防忘），`prompt` 写清醒来查什么、什么算好。人敲 `#wait [秒] [那句话]` 是同一工具的**发起人版本**
+  （`lua/tui/waitcmd.lua`）：`submit()` 先拦、不发模型，只记到期时间，到点把那句当**用户消息**交回
+  （`[#wait] 已等 Ns 醒来…`，busy 进 queue 不打断），状态栏 `wait:Ns`，Esc/Ctrl+C 取消，**不落盘 →
+  退出/`/reboot` 即消失**；秒数与回显复用 `wait_sec`/`wait_result(...,"#wait")`，别另写一套。
 - **HTML→PNG 三件套**走 `build/liblite_html.so`，与 `liblitehtml.so.0`/`libgumbo.so.0` 同目录靠 `$ORIGIN`：
   源码树要 `/opt/litehtml` 才能**编**，安装版不必也能**跑**；缺库别误读成「liblite_html 没编译」。
 - 工具输出 ≤32KB 头尾双端裁；`read` 文本限 workspace，图片可读 `$TMPDIR:/tmp:/var/tmp`，多文件用
