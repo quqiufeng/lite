@@ -687,11 +687,17 @@ function M:fold(msgs, summarize, opts)
     -- 白丢历史还不留摘要。opencode 的 SHRINK_STEPS 是同一个思路。
     local plan, tried
     local scales = opts.tail_scales or { 1, 0.5, 0.25 }
+    -- tail_turn_cap 覆盖：模型点名「只留最近 N 轮」时用（compact 工具）。
+    -- plan 读的是 self.tail_turn_cap，所以临时换、算完立刻换回来，
+    -- 绝不能让一次手动压缩改掉自动路径的缺省值。
+    local saved_turn_cap = self.tail_turn_cap
+    if opts.tail_turn_cap then self.tail_turn_cap = opts.tail_turn_cap end
     for _, sc in ipairs(scales) do
         plan = self:plan(msgs, { tail_scale = sc })
         tried = tried and (tried .. "," .. tostring(sc)) or tostring(sc)
         if plan.ok then break end
     end
+    self.tail_turn_cap = saved_turn_cap
     if not plan or not plan.ok then
         return {
             ok = false,
@@ -717,7 +723,14 @@ function M:fold(msgs, summarize, opts)
     end
 
     local cap = self:digest_max_chars()
-    local digest, err = summarize(text, self:digest_prompt(cap))
+    -- note：模型自己点名的关注点（compact 工具的 note 参数）。只追加到摘要的
+    -- system 提示里，不改进折叠区文本——摘要仍要按同一套骨架出结果。
+    local prompt = self:digest_prompt(cap)
+    if type(opts.note) == "string" and opts.note ~= "" then
+        prompt = prompt .. "\n\nWhat to keep in mind while folding (from the agent itself):\n"
+            .. M._clip(opts.note, 800)
+    end
+    local digest, err = summarize(text, prompt)
     if not digest or digest == "" then
         return { ok = false, reason = "summarize failed: " .. tostring(err), plan = plan }
     end

@@ -668,6 +668,39 @@ function M:schemas()
         {
             type = "function",
             ["function"] = {
+                name = "compact",
+                description = "Fold the middle of this session into a short briefing right now, "
+                    .. "instead of waiting for the automatic trigger. Use it when a sub-task is "
+                    .. "finished and the raw output behind you (big tool dumps, dead-end debugging) "
+                    .. "will not be referenced again: that text is charged on every request until "
+                    .. "something compresses it. Costs one summarizer call and resets the prompt "
+                    .. "cache prefix once, so call it at a natural boundary, not repeatedly. It only "
+                    .. "shrinks the window sent to the model — session messages and memory are kept, "
+                    .. "so `recall`/`history` still find the original text. Refuses (with a reason) "
+                    .. "when the foldable region is too small to be worth it. Nothing to configure: "
+                    .. "the split between briefing and verbatim tail is the same one autocompaction uses.",
+                parameters = {
+                    type = "object",
+                    properties = {
+                        keep_turns = {
+                            type = "integer",
+                            description = "How many recent user turns to keep verbatim. Omit for "
+                                .. "the session default (settings.context_turns). 1 keeps only what "
+                                .. "you are working on now and folds everything before it.",
+                        },
+                        note = {
+                            type = "string",
+                            description = "What the briefing must preserve, e.g. \"the failing "
+                                .. "test names and the fix still pending\". Goes into the "
+                                .. "summarizer's instructions, not the transcript.",
+                        },
+                    },
+                },
+            },
+        },
+        {
+            type = "function",
+            ["function"] = {
                 name = "reboot",
                 description = "Restart lite as a brand-new process (same terminal, same "
                     .. "session) so tools frozen at startup reload: new helper/*.lua plugins "
@@ -2333,6 +2366,28 @@ function M:execute(name, args)
         elseif name == "todo" then
             if not self.todos then return "error: todo disabled" end
             return self.todos:set(args.items)
+        elseif name == "compact" then
+            local agent = self.agent
+            if not agent or not agent.compact_now then
+                return "error: compaction unavailable (no agent attached)"
+            end
+            local ok, st = agent:compact_now({
+                keep_turns = args.keep_turns, note = args.note,
+            })
+            if not ok then
+                return "not compacted: " .. tostring(st and st.reason or "unknown reason")
+                    .. ". The window is unchanged; keep working, the automatic trigger still applies."
+            end
+            local s = (st and st.stats) or {}
+            local out = string.format(
+                "folded %d chars of transcript into a %d-char briefing (%d messages, kept %d user turn(s) verbatim, %d clipped)",
+                tonumber(s.before_chars) or 0, tonumber(s.digest_chars) or 0,
+                tonumber(st and st.messages) or 0, tonumber(s.kept_user) or 0,
+                tonumber(s.clipped) or 0)
+            if tonumber(s.dropped_user) and s.dropped_user > 0 then
+                out = out .. string.format("; %d long user message(s) went into the briefing", s.dropped_user)
+            end
+            return out .. ". Session messages and memory are untouched — recall/history still see the original text."
         elseif name == "reboot" then
             if not self.ctx or not self.ctx.settings then return "error: no ctx" end
             self.ctx.settings.reboot = true

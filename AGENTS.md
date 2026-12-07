@@ -62,9 +62,8 @@ MUST NOT：`python`/`sed -i` 改仓库文件（用 `edit`/`write`）；Chrome/We
   关闭命令只有这一条，`#退出微信模式`/`#终止`/`#关闭` 都已去掉；`modes {}` 全关，
   `modes {"mode":"wx"}` 单关，认 `wx/voice/all`；
   有模式开着时 `runtime_block` 每轮把这句（开的是什么 + 用哪个参数关）写进上下文，别自己
-  `bash` 去 kill 轮询进程。两条入口共用 `lua/tui/loop.lua:close_modes`，名字表 `lua/core/modes.lua`；
-  无 TUI（`--once`/serve）时工具直说关不了。**`modes` 只管关，没有 `result`/`note`**：
-  要不要收工由模型自己判断，不靠谁记账。
+  `bash` 去 kill 轮询进程。两条入口共用 `tui/loop.lua:close_modes`，名字表 `core/modes.lua`；
+  无 TUI（`--once`/serve）时直说关不了。**`modes` 只管关，没有 `result`/`note`**：收工与否模型自己判断。
 - **等一件现在还没好的东西 = `wait` 工具，不是 `bash sleep`**（真阻塞、不占 turn、Esc/Ctrl+C 中断；
   默认 300s、上限 `LITE_WAIT_MAX` 600s，夹了会说出来）。**用它不必等人敲命令**：跑几分钟的编译/测试/
   转码、`background=true` 起的长活、盯 serve 日志或远端盒子（ssh/`sdb` 轮询）、等文件/端口出现——先
@@ -74,14 +73,14 @@ MUST NOT：`python`/`sed -i` 改仓库文件（用 `edit`/`write`）；Chrome/We
   （`lua/tui/waitcmd.lua`）：`submit()` 先拦、不发模型，只记到期时间，到点把那句当**用户消息**交回
   （`[#wait] 已等 Ns 醒来…`，busy 进 queue 不打断），状态栏 `wait:Ns`，Esc/Ctrl+C 取消，**不落盘 →
   退出/`/reboot` 即消失**；秒数与回显复用 `wait_sec`/`wait_result(...,"#wait")`，别另写一套。
+- **窗口主动收 = `compact`**：只缩发出去的窗口，消息/记忆不删；无 stream 直拒。
 - **HTML→PNG 三件套**走 `build/liblite_html.so`，与 `liblitehtml.so.0`/`libgumbo.so.0` 同目录靠 `$ORIGIN`：
   源码树要 `/opt/litehtml` 才能**编**，安装版不必也能**跑**；缺库别误读成「liblite_html 没编译」。
 - 工具输出 ≤32KB 头尾双端裁；`read` 文本限 workspace，图片可读 `$TMPDIR:/tmp:/var/tmp`，多文件用
   `paths`；**短命令（ls/git/grep/单次检查）直接 `bash` 前台跑，别套 background**——套了只多一轮往返；
   `bash` 前台默认 120s 超时（exit 124），已知时长用 `timeout`（上限 `LITE_BASH_MAX` 600s）；
   不知多久的长活（编/测/转码/服务）才 `background=true`：nohup+setsid 拉走、立刻回 pid + 日志/rc
-  路径，跨轮继续；上限 `LITE_JOB_MAX`(3600s) 兜底别当空闲
-  （跑着就要 `wait` 盯）。TUI `Ctrl+C` 取消。回归测试先 commit 出 FAIL 再修。
+  路径，跨轮继续；上限 `LITE_JOB_MAX`(3600s)（跑着就要 `wait` 盯）。TUI `Ctrl+C` 取消。回归测试先 commit 出 FAIL 再修。
 - `finish_reason: length` = 撞 `LITE_MAX_OUTPUT_TOKENS`，**参数被截断不是写错 JSON**：拆小（长文档用
   `write` 的 `append=true`），别原样重试。
 

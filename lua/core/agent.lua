@@ -34,6 +34,9 @@ function M.new(ctx, provider, tools, session, memory)
         _failures = {},
         _usage_trace = usage_trace_enabled(),
     }, M)
+    -- tools 反过来指回 agent：compact 工具要能直接调 compaction（见 M:compact_now）。
+    -- 只在这里挂一处，main.lua 的三个 Tools.new 站点就不必各自记着补。
+    if tools then tools.agent = self end
     self.approval = Approval.new({
         mode = ctx.settings.approval,
         memory = memory,
@@ -314,6 +317,9 @@ function M:save_compact_state(st)
     self._compact_state = st
     if type(st) == "table" and type(st.baseline) == "number" then
         st.anchor = msg_anchor(self.ctx.session.messages[st.baseline])
+        -- 记账：压完那一刻的历史条数。compact 工具靠它判「有没有新东西」，
+        -- 否则模型再按一次就白花一次摘要调用（区域一样、baseline 也不动）。
+        st.n_msgs = #(self.ctx.session.messages or {})
     end
     if not (self.memory and self.memory.put) then return end
     local ttl = (self.memory.TTL and self.memory.TTL.long) or 0
@@ -542,7 +548,9 @@ function M:manual_window(keep)
 end
 
 -- 超阈值才压一次。返回 true 表示这次真的压了（调用方应重建视图）。
-function M:maybe_compact(stream, reserve, force)
+-- fold_opts 只在 compact 工具（模型点名压缩）时给：tail_turn_cap 覆盖尾巴轮数、
+-- note 追加给摘要模型的关注点。自动路径不传，行为与从前逐字节一致。
+function M:maybe_compact(stream, reserve, force, fold_opts)
     if not force and self:drop_first() then return false end
     local c = self:compactor()
     local st = self:compact_state()
@@ -577,21 +585,23 @@ function M:maybe_compact(stream, reserve, force)
     end
     -- fold 是重活（要调模型做摘要），单独记一笔：压缩卡顿和「模型慢」要能分开看。
     local p_t0 = prof and prof.now_ms()
-    local res = c:fold(self.ctx.session.messages, summarize, {
-        previous_digest = st and st.digest or nil,
-    })
+    local opts = fold_opts or {}
+    opts.previous_digest = st and st.digest or nil
+    local res = c:fold(self.ctx.session.messages, summarize, opts)
     if prof and p_t0 then
         prof.record("compact.fold", prof.now_ms() - p_t0, res.ok,
             res.stats and res.stats.region_chars or nil)
         if res.ok then prof.count("compact.ok") else prof.count("compact.skip") end
     end
     if not res.ok then
+        self._last_compact = { ok = false, reason = res.reason }
         self.ctx:emit("compact", { ok = false, reason = res.reason,
             used = used, line = line, plan = res.plan })
         return false
     end
     -- 新 baseline 必须真的有推进，否则下次还会重复压同一段。
     if st and res.baseline <= (st.baseline or 0) then
+        self._last_compact = { ok = false, reason = "no progress" }
         self.ctx:emit("compact", { ok = false, reason = "no progress" })
         return false
     end
@@ -608,6 +618,7 @@ function M:maybe_compact(stream, reserve, force)
         ok = true, stats = res.stats, baseline = res.baseline,
         rearm_chars = res.rearm_chars,
     })
+    self._last_compact = { ok = true, stats = res.stats, baseline = res.baseline }
     -- fold 也是 cache reset：digest 一换，后面整段历史都不在缓存里了。
     self.ctx:note_cache_reset("fold", {
         dropped = res.stats and res.stats.dropped_user,
@@ -618,6 +629,52 @@ function M:maybe_compact(stream, reserve, force)
         self.tools:on_compact({ stats = res.stats, baseline = res.baseline })
     end
     return true
+end
+
+-- 模型侧的压缩入口（compact 工具）：不看触发线，现在就把中段折成摘要。
+--
+-- 为什么要一个模型能按的开关：自动压缩只在撞到 budget 时发生。模型比谁都清楚
+-- 「这个子任务收尾了，前面那 40 条调试输出不会再被引用」，但它只能干看着那段
+-- 原文留在每一次请求的前缀里付全价——直到下次撞线才被动清掉。这就是论文里
+-- memory 支柱和 lite 的差口：**谁来决定压哪段**。
+--
+-- 边界刻意保守（和 /compact 同一套账）：session.messages 一条不删，压的只是
+-- 发出去的那个窗口；摘要仍走既有 fold→digest 路径，baseline/rearm/锚点/前缀
+-- reset 记账全部复用，没有第二套压缩实现。
+-- keep_turns：尾巴要逐字保留几轮 user（缺省沿用 settings.context_turns）。
+function M:compact_now(opts)
+    opts = opts or {}
+    local before = #(self.ctx.session.messages or {})
+    local keep = tonumber(opts.keep_turns) or tonumber(opts.keep)
+    if keep and keep <= 0 then keep = nil end
+    local fold_opts = {}
+    if keep then fold_opts.tail_turn_cap = math.floor(keep) end
+    if type(opts.note) == "string" and opts.note ~= "" then
+        fold_opts.note = opts.note
+    end
+    -- 摘要要真发一次请求，必须有 stream。工具循环里 self._stream 就是本轮那条；
+    -- 没有它（进程外的工具调用）就直说，不要造一个假摘要。
+    if type(self._stream) ~= "function" then
+        return false, { ok = false, reason = "no stream available to summarize with",
+            messages = before }
+    end
+    -- 上次压完到现在一条消息都没多：区域还是那段、baseline 也不会动，
+    -- 再压一次只是白花一次摘要调用。直接说「没有新东西」。
+    local prev = self:compact_state()
+    if prev and prev.n_msgs == before and (prev.baseline or 0) > 1 then
+        return false, { ok = false, reason = "nothing new since the last fold",
+            messages = before }
+    end
+    self._last_compact = nil
+    local ok = self:maybe_compact(self._stream, 0, true, fold_opts)
+    local last = self._last_compact or {}
+    return ok, {
+        ok = ok,
+        reason = last.reason,
+        stats = last.stats,
+        baseline = last.baseline,
+        messages = before,
+    }
 end
 
 -- 硬安全上限：只在压缩没能把 prompt 拉回预算内时兜底。
@@ -1217,6 +1274,10 @@ end
 
 function M:_loop(text, stream)
     local ctx = self.ctx
+    -- compact 工具在工具循环里被调用时，要拿当前回合的 stream 才能做摘要
+    -- （summarize 没有 stream 直接回 "no stream"）。这里记一份，跨轮不必清：
+    -- 旧 stream 在下一轮开始前不会被用到，而每轮开头都会覆盖它。
+    self._stream = stream
     -- on_user_turn：插件可以在进模型前改写本轮输入（补环境信息、加前缀等）。
     if self:has_hooks("on_user_turn") then
         local t = self.tools:on_user_turn(text)

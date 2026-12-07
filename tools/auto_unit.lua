@@ -3853,6 +3853,81 @@ do
     check(type(tail.content) == "string", "drop_first tail is text")
 end
 
+-- compact 工具：模型点名压缩（agent:compact_now）。它不看触发线，
+-- 但必须复用同一套 fold→digest 账；失败要说清原因，不许造假摘要。
+do
+    local Context = require("context")
+    local Agent = require("core.agent")
+
+    local function build(stream)
+        local ctx = Context.new({ cwd = "/tmp", context_chars = 60000, max_turns = 1 })
+        local agent = Agent.new(ctx, { stream = stream }, { schemas = function() return {} end },
+            { append = function() end })
+        agent:ensure_system()
+        agent._stream = stream
+        for i = 1, 20 do
+            ctx.session.messages[#ctx.session.messages + 1] = {
+                role = "user", content = "question " .. i .. " " .. string.rep("x", 600),
+            }
+            ctx.session.messages[#ctx.session.messages + 1] = {
+                role = "assistant", content = "answer " .. i .. " " .. string.rep("y", 600),
+            }
+        end
+        return ctx, agent
+    end
+
+    local seen_prompt, calls = nil, 0
+    local function stream(msgs)
+        calls = calls + 1
+        seen_prompt = msgs[1] and msgs[1].content
+        return { content = "## Goal\nfolded work\n## Pending\n- finish the task" }
+    end
+
+    local ctx, agent = build(stream)
+    local cap_before = agent:compactor().tail_turn_cap
+    local ok, st = agent:compact_now({ keep_turns = 2, note = "keep the failing test names" })
+    check(ok == true, "compact tool folds on demand")
+    check(calls == 1, "compact tool calls the summarizer once")
+    check(st and st.stats and st.stats.before_chars > 0, "compact tool reports before_chars")
+    check(st.stats.after_chars < st.stats.before_chars, "compact tool shrinks the window")
+    check(type(seen_prompt) == "string"
+        and seen_prompt:find("keep the failing test names", 1, true) ~= nil,
+        "compact note reaches the summarizer prompt")
+    local saved = agent:compact_state()
+    check(saved and type(saved.digest) == "string" and saved.digest ~= "",
+        "compact tool saves a digest")
+    check(saved.baseline and saved.baseline > 1, "compact tool advances the baseline")
+    check(saved.n_msgs == #ctx.session.messages, "compact tool records the message count")
+    check(agent:compactor().tail_turn_cap == cap_before,
+        "compact keep_turns does not leak into the auto path")
+
+    -- 一条消息都没多时再压一次：不许白花一次摘要调用。
+    local again, st2 = agent:compact_now({})
+    check(again == false, "compact tool refuses a redundant fold")
+    check(st2.reason == "nothing new since the last fold", "redundant fold says why")
+    check(calls == 1, "redundant fold costs no summarizer call")
+
+    -- 没有 stream = 进程外调用，明确拒绝，不造假摘要。
+    local _, nostream = build(nil)
+    local ok3, st3 = nostream:compact_now({ note = "x" })
+    check(ok3 == false, "compact tool refuses without a stream")
+    check(st3.reason == "no stream available to summarize with",
+        "missing stream reports its own reason")
+
+    -- 历史太短/太薄：沿用 fold 自己的判据拒绝，窗口保持原样。
+    local ctx2 = Context.new({ cwd = "/tmp", context_chars = 60000, max_turns = 1 })
+    local small = Agent.new(ctx2, { stream = stream }, { schemas = function() return {} end },
+        { append = function() end })
+    small:ensure_system()
+    small._stream = stream
+    local before_n = #ctx2.session.messages
+    local ok4, st4 = small:compact_now({ keep_turns = 1 })
+    check(ok4 == false, "compact tool refuses a window with nothing to fold")
+    check(type(st4.reason) == "string" and st4.reason ~= "", "empty fold explains itself")
+    check(#ctx2.session.messages == before_n, "refused fold leaves session messages alone")
+    check(small:compact_state() == nil, "refused fold saves no state")
+end
+
 -- 硬上限兜底：压缩救不回来时才丢最老消息，但**必须保住已有 digest**
 do
     local Context = require("context")
