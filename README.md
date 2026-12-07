@@ -298,7 +298,10 @@ sudo cp helper/units/*.service /etc/systemd/system/ && sudo systemctl enable --n
 ```
 
 - 路径一律从 `$HOME`/`$LITE_HOME` 推（`helper/lib/paths.lua`），unit 里用 `%h`，**没有 `/root` 硬编码**。
-- 依赖：`$LITE_HOME/lib/sherpa`（sherpa-onnx 运行库）、ORT **1.29**（apt 的 1.21 在 dlopen 阶段 SIGILL）。
+- 依赖：`$LITE_HOME/lib/sherpa`（sherpa-onnx 运行库）+ 一个 onnxruntime，**必须与
+  `libsherpa-onnx-c-api.so` 编进去的符号版本一致**（apt 的 1.21 在 dlopen 阶段 SIGILL；
+  版本对不上是链接期就炸 `undefined reference to OrtGetApiBase@VERS_1.28.2`）。查法：
+  `readelf -V <sherpa>/libsherpa-onnx-c-api.so | grep VERS_`，再挑同号那份 ORT。
 - 模型下载：`helper/scripts/matcha_get.sh`、`melo_get.sh`（`LITE_MODELS` 可改根目录）。
 - 踩过的坑：`build.sh` 一律先编到 `/tmp/*.new` 再 `mv`（`cc -o 目标` 会先删旧二进制，链接失败就没得救）；
   `ocrd` 必须把 `ocr_simple.c` 一起编（否则 `undefined reference to ocr_simple_create`）。
@@ -322,6 +325,23 @@ LITE_SYSROOT=~/arm64-sysroot ./build_arm64.sh --package --deploy root@<盒子>  
 （`cannot open shared object file: libonnxruntime.so`）。所以要瘦包必须显式 `--no-ort`，
 由目标机自备（`/usr/lib` 或 `<app>/lib`）。直接用 `tools/package.sh` 时开关仍是
 `LITE_DIST_WITH_ORT=1`（`package.sh` 自己的默认值没动，窄接口优先）。
+
+**本机（x86_64）打全包**：`package.sh` 找运行库的判据是「`$VOICE_LIB_DIR` 里**同时**有
+`libsherpa-onnx-c-api.so` 和 `libonnxruntime.so*`」，而本机这俩通常分在两处（sherpa 在
+`/opt/sherpa-onnx/lib`，ORT 在 `/usr/local/lib`，且后者未必是对得上的版本）：
+
+```bash
+LITE_VOICE_LIB=/opt/sherpa-onnx/lib \                       # 它自带同源的 libonnxruntime.so
+LITE_ORT_INC=/path/to/ort/include \                        # 只要 onnxruntime_c_api.h 那层
+LITE_DIST_WITH_ORT=1 LITE_DIST_MAX_FILE_MB=32 ./tools/release.sh
+```
+
+- 少了这份运行库，**本机包只打一条 `[WARN]` 就降级**（`bin/` 只剩 `asrctl`/`lite-rms`），
+  交叉包则是硬 `[FAIL] exit 1`——所以本机更容易「看起来打包成功、装完没有 asrd/ttsd/ocrd」。
+- `LITE_DIST_WITH_ORT=1` 是自足的前提（三个守护全 `NEEDED` 它），代价是包从 20M 涨到 ~39M，
+  而且是**两份** ORT（`lib/` 给 lite 自己 OCR、`lib/sherpa/` 给守护）；`LITE_DIST_MAX_FILE_MB=32`
+  用于放行 16M 体积闸门。胖包只适合本机自用，发盒子仍走 `build_arm64.sh --package`。
+- OCR 模型不必进包：`LITE_OCR_MODELS=/data/models/ocr` 指过去即可。
 
 **构建期**：gcc / cmake / pkg-config / OpenMP、`libpng` `libjpeg` `libwebp` 开发包。
 

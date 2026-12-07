@@ -271,6 +271,10 @@ if [ -f "$ROOT/helper/asrsrc/asrd.c" ] && [ -f "$ROOT/helper/ocrsrc/ocrd.c" ]; t
             echo "package: [WARN] 缺 sherpa-onnx/onnxruntime 运行库（找的是 ${VOICE_LIB_DIR:-<未设>}）" >&2
             echo "         只编 asrctl/lite-rms，asrd/ttsd/ocrd 不进包；要全编就：" >&2
             echo "         LITE_VOICE_LIB=/path/to/lib LITE_ORT_INC=/path/to/onnxruntime/include ./tools/package.sh" >&2
+            # 本机打包常见坑（详见 README「本机（x86_64）打全包」）：sherpa 与 ORT 必须同源。
+            # /opt/sherpa-onnx/lib 自带同版本 libonnxruntime.so；拿系统那份（1.20）去配 1.28 的
+            # sherpa 会在链接期炸 OrtGetApiBase@VERS_1.28.2。另外本机缺运行库只降级不失败，
+            # 所以「打包成功」不等于 bin/ 里有 asrd/ttsd/ocrd——装完要 ls 一眼。
             # 交叉包降级成「没有语音/OCR」= 少 11MB、打包全程绿灯、盒子上 asrd/ttsd/ocrd
             # 根本不存在（2026-12-04 实测：漏传 LITE_SYSROOT，19M 的包缩成 8.3M，只有一条
             # WARN 混在几十行输出里）。交叉包是给盒子发的，缺语音就等于发了个残包，当场失败。
