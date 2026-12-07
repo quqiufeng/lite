@@ -224,6 +224,7 @@ system/schema 固定成本、解除 sticky 前沿，逐档减半直到这条请�
 | `LITE_APPROVAL` | auto | `auto` / `ask` / `deny` |
 | `LITE_SANDBOX` / `LITE_SANDBOX_NET` | — / 1 | bwrap bash 沙箱 / 沙箱内网络 |
 | `LITE_JOB_DIR` / `LITE_JOB_MAX` | `$TMPDIR/lite-jobs` / 3600 | `bash background=true` 的日志与退出码目录（两天前的自动清）/ 后台任务硬上限秒，超时 exit 124 |
+| `LITE_BASH_MAX` | 600 | 前台 `bash` 的 `timeout` 参数上限秒（默认 120，模型自己点名时长时夹到这个值，夹了会在结果里说出来） |
 | `LITE_PLUGINS` | 1 | `0` 关闭插件与 hook |
 | `LITE_DEBUG_LOG` | — | JSONL 调试日志 |
 | `LITE_SERVE_PORT` | 8765 | serve/attach 默认端口 |

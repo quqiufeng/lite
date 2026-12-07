@@ -78,8 +78,9 @@ MUST NOT：`python`/`sed -i` 改仓库文件（用 `edit`/`write`）；Chrome/We
   源码树要 `/opt/litehtml` 才能**编**，安装版不必也能**跑**；缺库别误读成「liblite_html 没编译」。
 - 工具输出 ≤32KB 头尾双端裁；`read` 文本限 workspace，图片可读 `$TMPDIR:/tmp:/var/tmp`，多文件用
   `paths`；**短命令（ls/git/grep/单次检查）直接 `bash` 前台跑，别套 background**——套了只多一轮往返；
-  `bash` 前台 120s 硬超时（exit 124），只有长活（编/测/转码/服务）才 `background=true`：
-  nohup+setsid 拉走、立刻回 pid + 日志/rc 路径，跨轮继续；上限 `LITE_JOB_MAX`(3600s) 兜底别当空闲
+  `bash` 前台默认 120s 超时（exit 124），已知时长用 `timeout`（上限 `LITE_BASH_MAX` 600s）；
+  不知多久的长活（编/测/转码/服务）才 `background=true`：nohup+setsid 拉走、立刻回 pid + 日志/rc
+  路径，跨轮继续；上限 `LITE_JOB_MAX`(3600s) 兜底别当空闲
   （跑着就要 `wait` 盯）。TUI `Ctrl+C` 取消。回归测试先 commit 出 FAIL 再修。
 - `finish_reason: length` = 撞 `LITE_MAX_OUTPUT_TOKENS`，**参数被截断不是写错 JSON**：拆小（长文档用
   `write` 的 `append=true`），别原样重试。

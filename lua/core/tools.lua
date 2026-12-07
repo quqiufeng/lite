@@ -362,15 +362,23 @@ function M:schemas()
                 name = "bash",
                 description = "Run a shell command on the host. Network access (curl/wget) is allowed; use bash for builds/tests and live external data. Do not inspect repository files with it unless the user asks about the project. "
                     .. "Short commands (ls, git, grep, cat, one-shot checks) run directly in the foreground: "
-                    .. "just call bash and wait. Foreground calls are killed at 120s (exit 124), so reserve "
-                    .. "background=true for work that may exceed that (builds, test suites, ffmpeg, "
-                    .. "downloads, servers): it returns at once with a pid and a log path, and the command "
-                    .. "keeps running across turns. Do not background trivially fast commands — it only "
-                    .. "adds a second round trip.",
+                    .. "just call bash and wait. Foreground calls are killed at 120s by default (exit 124) "
+                    .. "— if you already know the command takes longer (a build, a test suite, an ffmpeg run), "
+                    .. "say so with `timeout` instead of hitting the wall; if you do not know how long it "
+                    .. "takes, use background=true: it returns at once with a pid and a log path, and the "
+                    .. "command keeps running across turns. Do not background trivially fast commands — it "
+                    .. "only adds a second round trip.",
                 parameters = {
                     type = "object",
                     properties = {
                         command = { type = "string" },
+                        timeout = {
+                            type = "integer",
+                            description = "Foreground kill budget in seconds, default 120, clamped to "
+                                .. "LITE_BASH_MAX (600). Set it when you know the job is long; the "
+                                .. "reply names the real value if it got clamped. Ignored with "
+                                .. "background=true (that hard cap is LITE_JOB_MAX).",
+                        },
                         background = {
                             type = "boolean",
                             description = "true = run detached (nohup) and return pid + log path "
@@ -737,10 +745,18 @@ function M:_shell_cmd(command)
     return "bash -lc " .. shq(command2)
 end
 
-function M:start_bash(command)
+-- TUI 异步通道：和 M:bash 同一个 timeout 口径，否则「timeout=300」只在不带 TUI 时生效，
+-- 而 TUI 才是日常那条路（Proc 到点 killpg，exit_code=124）。
+function M:start_bash(command, args)
     local run, err = self:_shell_cmd(command)
     if not run then return nil, err end
-    return Proc.new(run, { timeout = 120 })
+    local sec, clamped = M.bash_sec(type(args) == "table" and args.timeout or nil)
+    local proc = Proc.new(run, { timeout = sec })
+    if proc then
+        proc.bash_sec = sec
+        proc.bash_clamped = clamped
+    end
+    return proc
 end
 
 -- 退出码 → 一句话语义：模型不用猜 124/127 是什么。
@@ -833,6 +849,20 @@ end
 -- 而且 SIGKILL 打断编译会留下半写的 .o、没 flush 的输出（proc.lua:poll 的 timeout 分支）。
 -- 后台模式两件事一起避开：不受前台超时约束，输出直接落盘，随时 tail，退出码也在盘上。
 M.BASH_SEC = 120
+-- 自己能报的时长上限：模型知道要在跑 5 分钟的编译，就该说 300，而不是撞 120s 的墙
+-- 再退回 background。夹到 [1, LITE_BASH_MAX]，夹了要说出来（说假话比不报更糟）。
+M.BASH_MAX = tonumber(os.getenv("LITE_BASH_MAX") or "") or 600
+
+-- 归一化前台超时：缺省 BASH_SEC，夹到 [1, BASH_MAX]，第二个返回值说明夹没夹。
+function M.bash_sec(v)
+    local want = tonumber(v)
+    local clamped = false
+    local n = want
+    if not n then n = M.BASH_SEC end
+    if n > M.BASH_MAX then n, clamped = M.BASH_MAX, true end
+    if n < 1 then n, clamped = 1, want ~= nil and want < 1 end
+    return math.floor(n), clamped
+end
 
 -- 模型经常把布尔写成字符串（"true"/"1"），只认 `== true` 会静默退回前台。
 function M.flag(v)
@@ -892,13 +922,15 @@ function M:bash_background(command)
 end
 
 function M:bash(command, args)
-    if type(args) == "table" and M.flag(args.background) then
+    args = type(args) == "table" and args or {}
+    if M.flag(args.background) then
         return self:bash_background(command)
     end
     local cmd, serr = self:_shell_cmd(command)
     if not cmd then return "error: " .. tostring(serr) end
 
-    local p = io.popen("timeout " .. tostring(M.BASH_SEC) .. " " .. cmd
+    local sec, clamped = M.bash_sec(args.timeout)
+    local p = io.popen("timeout " .. tostring(sec) .. " " .. cmd
         .. " 2>&1; echo __lite_rc=$?", "r")
     if not p then return "error: cannot start bash" end
     local out = p:read("*a") or ""
@@ -908,7 +940,12 @@ function M:bash(command, args)
     if not rc then
         out = out .. "\n[exit nonzero]"
     else
-        out = out .. M.exit_note(rc, M.BASH_SEC)
+        out = out .. M.exit_note(rc, sec)
+    end
+    -- 夹了必须说出来：不报的话模型以为给了 3600s、实际 600s，下一条还会踩同一个坑。
+    if clamped then
+        out = out .. string.format("\n[timeout %s clamped to %ds: max is LITE_BASH_MAX=%ds]",
+            tostring(args.timeout), sec, M.BASH_MAX)
     end
     return truncate_mid(out, BASH_MAX_OUT)
 end

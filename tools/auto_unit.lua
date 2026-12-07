@@ -334,6 +334,23 @@ do
     local rt = Prompt.runtime_block(ctx, { turn = 3, max_turns = 12 })
     check(rt:find("Current local date/time", 1, true) ~= nil,
         "runtime block carries the clock")
+
+    -- meter：没有请求数就不该出声（新会话第一轮报「0 次请求」是噪声）；
+    -- 有了就必须带上请求数 / token / 命中率——模型只有看见账单才会自己收敛。
+    check(rt:find("Session meter", 1, true) == nil, "meter stays quiet before the first request")
+    ctx.session.usage.requests = 12
+    ctx.session.usage.prompt = 128432
+    ctx.session.usage.completion = 4096
+    ctx.session.usage.cache_hit = 100
+    ctx.session.usage.cache_miss = 28
+    local metered = Prompt.runtime_block(ctx, { turn = 3, max_turns = 12 })
+    check(metered:find("Session meter: 12 request(s)", 1, true) ~= nil,
+        "meter reports the request count")
+    check(metered:find("132.5k tokens", 1, true) ~= nil,
+        "meter sums prompt+completion and shortens it")
+    check(metered:find("cache hit 78%", 1, true) ~= nil,
+        "meter reports the cache hit ratio")
+    check(metered:find("process up", 1, true) ~= nil, "meter reports the process uptime")
     check(rt:find("turn 3/12", 1, true) ~= nil, "runtime block carries loop budget")
     check(rt:find("9 turn", 1, true) ~= nil, "runtime block counts remaining turns")
 
@@ -5261,6 +5278,16 @@ do
         "exit note 124 names the real budget")
     check(Tools.exit_note(127):find("command not found", 1, true) ~= nil, "exit note 127")
     check(Tools.exit_note(3) == "\n[exit 3]", "exit note other")
+
+    -- bash 的 timeout 参数：缺省 120，夹到 [1, LITE_BASH_MAX]，夹了要能说出来
+    check(Tools.bash_sec(nil) == Tools.BASH_SEC, "bash timeout defaults to BASH_SEC")
+    check(Tools.bash_sec(300) == 300, "bash timeout honours a known duration")
+    local capped, was_capped = Tools.bash_sec(99999)
+    check(capped == Tools.BASH_MAX and was_capped, "bash timeout clamps to BASH_MAX")
+    check(Tools.bash_sec(0) == 1, "bash timeout has a floor of 1s")
+    local clamped = t:execute("bash", { command = "echo hi", timeout = 99999 })
+    check(clamped:find("hi", 1, true) ~= nil, "bash timeout run still returns output")
+    check(clamped:find("clamped to", 1, true) ~= nil, "bash says when the timeout got clamped")
 
     -- background：模型把布尔写成字符串也要认，只认 == true 会静默退回前台
     check(Tools.flag(true) and Tools.flag("true") and Tools.flag("1") and Tools.flag(1),

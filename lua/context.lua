@@ -9,6 +9,9 @@ function M.new(opts)
             id = opts.id or os.date("%Y%m%d-%H%M%S"),
             cwd = opts.cwd or os.getenv("PWD") or ".",
             model = opts.model or "deepseek-flash",
+            -- 进程起点：meter 要报「这个会话已经跑了多久」，没有起点就只能报 0。
+            -- 只记本进程（跨 /reboot 会重置）——重启前的墙钟时间不在盘上，编不得。
+            started_at = os.time(),
             messages = {},
             turn = 0,
             busy = false,

@@ -1447,10 +1447,16 @@ function M:_loop(text, stream)
                     -- 前台再 poll 它就回到「120s 一到 killpg」的老路上。
                     if self.async and name == "bash" and self.tools.start_bash
                         and not self.tools.flag(args.background) then
-                        local proc, perr = self.tools:start_bash(args.command or "")
+                        local proc, perr = self.tools:start_bash(args.command or "", args)
                         if not proc then return "error: " .. tostring(perr) end
-                        local out = coroutine.yield({ kind = "proc", proc = proc })
-                        return tostring(out or "")
+                        local out = tostring(coroutine.yield({ kind = "proc", proc = proc }) or "")
+                        -- 夹了要说出来（和同步通道同一句话），不然模型以为自己拿到了 3600s。
+                        if proc.bash_clamped then
+                            out = out .. string.format(
+                                "\n[timeout %s clamped to %ds: max is LITE_BASH_MAX=%ds]",
+                                tostring(args.timeout), proc.bash_sec, self.tools.BASH_MAX)
+                        end
+                        return out
                     end
                     -- wait 必须走异步 proc：同步死等会冻住 TUI（状态栏不动、
                     -- Esc 排队），而 bash 工具那条路是 timeout 120 硬超时。

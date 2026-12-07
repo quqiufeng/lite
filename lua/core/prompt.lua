@@ -187,6 +187,21 @@ function M.system_prompt(ctx, opts)
     return out
 end
 
+-- 大数字读得快才有人看：128432 → 128.4k，1240000 → 1.2M。
+local function short_num(n)
+    n = tonumber(n) or 0
+    if n >= 1e6 then return string.format("%.1fM", n / 1e6) end
+    if n >= 1e4 then return string.format("%.1fk", n / 1e3) end
+    return tostring(math.floor(n))
+end
+
+local function short_span(sec)
+    sec = math.floor(tonumber(sec) or 0)
+    if sec < 60 then return sec .. "s" end
+    if sec < 3600 then return string.format("%dm", sec / 60) end
+    return string.format("%.1fh", sec / 3600)
+end
+
 -- 每轮易变上下文：本地时钟 + 循环预算。作为本轮最后一条 system 消息追加，
 -- 让 system prompt（前缀）保持字节稳定，命中 provider 的 prefix cache。
 function M.runtime_block(ctx, opts)
@@ -218,6 +233,29 @@ function M.runtime_block(ctx, opts)
             .. "(same as the user typing `#退出`). Do not kill the polling process with bash — "
             .. "the tool reports what actually closed.",
             Modes.describe(on), one, Modes.label(on[1]))
+    end
+    -- meter：会话累计花了多少。模型看不见账单就会一直读大文件、反复重试——
+    -- 论文里这叫 model-facing cost，靠它自己收敛比靠外层砍 turn 有效。
+    -- 数字取自 ctx.session.usage（跨 /reboot 由 restore_usage 接回），
+    -- 只报"能自己核对的量"：请求数 / token / 本进程活了多久，不编单价。
+    local usage = ctx and ctx.session and ctx.session.usage
+    if type(usage) == "table" and (tonumber(usage.requests) or 0) > 0 then
+        local pt = (tonumber(usage.prompt) or 0) + (tonumber(usage.completion) or 0)
+        local hit = tonumber(usage.cache_hit) or 0
+        local miss = tonumber(usage.cache_miss) or 0
+        local bits = {
+            string.format("%d request(s)", usage.requests),
+            string.format("%s tokens", short_num(pt)),
+        }
+        if hit + miss > 0 then
+            bits[#bits + 1] = string.format("cache hit %.0f%%", hit / (hit + miss) * 100)
+        end
+        local started = tonumber(ctx.session.started_at)
+        if started and started > 0 then
+            bits[#bits + 1] = "process up " .. short_span(os.time() - started)
+        end
+        lines[#lines + 1] = "Session meter: " .. table.concat(bits, " · ")
+            .. ". That is real money: spend it on what you cannot get from one `bash grep`."
     end
     local turn = tonumber(opts.turn)
     local max_turns = tonumber(opts.max_turns)
