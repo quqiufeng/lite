@@ -318,7 +318,8 @@ sudo cp helper/units/*.service /etc/systemd/system/ && sudo systemctl enable --n
 `helper/<name>-<ts>.so` + 清单，目标机 `ffi.load` 即可用，**不用再上板子 `cc`**：
 
 ```bash
-LITE_SYSROOT=~/arm64-sysroot ./build_arm64.sh --package --deploy root@<盒子>   # 常规（自足，含 ORT）
+./build_arm64.sh --package --deploy root@<盒子>   # 常规（自足，含 ORT）；sysroot 自动探
+                                                  # ~/arm64-sysroot-236 → ~/arm64-sysroot
 ./build_arm64.sh --package --no-ort               # 瘦包：目标机自备 libonnxruntime
 ```
 
@@ -382,15 +383,15 @@ LITE_DIST_WITH_ORT=1 LITE_DIST_MAX_FILE_MB=32 ./tools/release.sh
 
 ```bash
 # ① 造 sysroot（在目标机上或 ssh 拉，约 2GB；litehtml/gumbo 一并带上，断链软链要重指）
-rsync -a --delete root@<盒子>:/usr/ $HOME/arm64-sysroot/usr/
-rsync -a root@<盒子>:/opt/litehtml $HOME/arm64-sysroot/opt/    # 源码树要 /opt/litehtml 才能编
-ln -sfn src/include $HOME/arm64-sysroot/opt/litehtml/include
+rsync -a --delete root@<盒子>:/usr/ $HOME/arm64-sysroot-236/usr/
+rsync -a root@<盒子>:/opt/litehtml $HOME/arm64-sysroot-236/opt/    # 源码树要 /opt/litehtml 才能编
+ln -sfn src/include $HOME/arm64-sysroot-236/opt/litehtml/include
 
 # ② 交叉编原生库（产物进 build-arm64/，逐个 od 验 e_machine=183）
-LITE_SYSROOT=$HOME/arm64-sysroot ./tools/cross.sh --clean        # --arch armv7 走 cmake-armv7.cmake
+LITE_SYSROOT=$HOME/arm64-sysroot-236 ./tools/cross.sh --clean        # --arch armv7 走 cmake-armv7.cmake
 
 # ③ 交叉打包 + 灌目标机（install.sh 认 tarball 是现成产物，不会二次打包）
-LITE_BUILD_DIR=$PWD/build-arm64 LITE_DIST_ARCH=arm64 LITE_SYSROOT=$HOME/arm64-sysroot ./tools/package.sh
+LITE_BUILD_DIR=$PWD/build-arm64 LITE_DIST_ARCH=arm64 LITE_SYSROOT=$HOME/arm64-sysroot-236 ./tools/package.sh
 scp dist/lite-linux-arm64.tar.gz root@<盒子>:/root/ && ssh root@<盒子> '
   cd /root && rm -rf lite-linux-arm64 && tar xzf lite-linux-arm64.tar.gz && ./lite-linux-arm64/tools/install.sh'
 ```

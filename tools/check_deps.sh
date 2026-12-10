@@ -79,6 +79,16 @@ fi
 XCC="${CROSS_CC:-aarch64-linux-gnu-gcc}"
 if command -v "$XCC" >/dev/null 2>&1; then
     echo "[OK]   $XCC (交叉编 asrd/ttsd/ocrd，optional)"
+    # 与 build_arm64.sh / cross.sh 同一顺序：优先 -236（bookworm / glibc 2.36），
+    # 再退 arm64-sysroot。三处一起改，否则这里报的「缺 sherpa/ORT」和真正编时
+    # 用的不是同一棵树。
+    if [ -z "${LITE_SYSROOT:-}" ]; then
+        if [ -d "$HOME/arm64-sysroot-236" ]; then
+            LITE_SYSROOT="$HOME/arm64-sysroot-236"
+        elif [ -d "$HOME/arm64-sysroot" ]; then
+            LITE_SYSROOT="$HOME/arm64-sysroot"
+        fi
+    fi
     _sr="${LITE_SYSROOT:-$HOME/arm64-sysroot}"
     if [ -f "$_sr/opt/voice/lib/libsherpa-onnx-c-api.so" ] && [ -f "$_sr/opt/voice/lib/libonnxruntime.so" ]; then
         echo "[OK]   sysroot  $_sr/opt/voice/lib (sherpa-onnx + ORT)"

@@ -11,7 +11,7 @@
 #               本机的 build/ 一个字节都不碰。打完包用 package.sh --build-dir 指向它。
 #
 # sysroot 不是仓库内容（几百 MB，且有目标机的系统库），放仓库外：
-#   LITE_SYSROOT=~/arm64-sysroot（默认），造法见 README「交叉编译」。
+#   LITE_SYSROOT=~/arm64-sysroot-236（未设则探 -236 → arm64-sysroot），造法见 README「交叉编译」。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -23,7 +23,8 @@ usage() {
 用法: tools/cross.sh [选项]
   --arch arm64|armv7     目标架构（默认 arm64）
   --build-dir DIR        产物目录（默认 build-arm64/，可与 build.sh 并存）
-  --sysroot DIR          arm64 系统库根（默认 $LITE_SYSROOT 或 ~/arm64-sysroot）
+  --sysroot DIR          arm64 系统库根（默认 $LITE_SYSROOT，未设则探 ~/arm64-sysroot-236
+                         再退 ~/arm64-sysroot）
   --jobs N               并行度（默认 nproc）
   --clean                先删产物目录（cmake 缓存里的旧编译器会让产物「绿着错架构」）
   -h, --help
@@ -35,6 +36,16 @@ EOF
 
 ARCH="arm64"
 BUILD_DIR=""
+# sysroot 挑哪份：LITE_SYSROOT 显式给了就用它，否则优先 -236（bookworm / glibc 2.36，
+# 发布底线 GLIBC≤2.35 靠它），再退 arm64-sysroot。与 build_arm64.sh 同一顺序，
+# 别只改一边 —— 门面和分步跑会挑到不同 sysroot，症状是「一边编得过一边编不过」。
+if [ -z "${LITE_SYSROOT:-}" ]; then
+    if [ -d "$HOME/arm64-sysroot-236" ]; then
+        LITE_SYSROOT="$HOME/arm64-sysroot-236"
+    elif [ -d "$HOME/arm64-sysroot" ]; then
+        LITE_SYSROOT="$HOME/arm64-sysroot"
+    fi
+fi
 SYSROOT="${LITE_SYSROOT:-$HOME/arm64-sysroot}"
 JOBS="$(nproc)"
 CLEAN=0

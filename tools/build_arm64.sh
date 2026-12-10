@@ -11,7 +11,8 @@
 #   tools/build.sh       ← 给当前机器编，产物 build/，本机 lite 直接用
 #   tools/build_arm64.sh ← 给盒子编，产物 build-arm64/，本机 build/ 一字节不碰
 #
-# sysroot 不是仓库内容（约 2GB，含目标机系统库），放仓库外，默认 ~/arm64-sysroot。
+# sysroot 不是仓库内容（约 2GB，含目标机系统库），放仓库外：默认探 ~/arm64-sysroot-236
+# （bookworm / glibc 2.36，发布底线 GLIBC≤2.35 靠它），没有再退 ~/arm64-sysroot。
 # 没有就 --fetch-sysroot <host> 从目标机 rsync 一份（只读远端，只写本机目录）。
 #
 # 用法: ./tools/build_arm64.sh [选项]
@@ -28,7 +29,8 @@ usage() {
 只管「编 arm64 的二进制和 .so」，下面是全部选项，不给就只编不打包不部署。
 
   --arch arm64|armv7     目标架构（默认 arm64）
-  --sysroot DIR          系统库根（默认 $LITE_SYSROOT 或 ~/arm64-sysroot）
+  --sysroot DIR          系统库根（默认 $LITE_SYSROOT，未设则探 ~/arm64-sysroot-236
+                         再退 ~/arm64-sysroot）
   --fetch-sysroot HOST   先从目标机 rsync 一份 sysroot（约 2GB，断链软链会重指）
   --jobs N               并行度（默认 nproc）
   --clean                先删产物目录（cmake 缓存残留是「绿着错架构」的头号原因）
@@ -57,6 +59,17 @@ EOF
 }
 
 ARCH="arm64"
+# sysroot 挑哪份：LITE_SYSROOT 显式给了就用它；否则按「能用的先」探：
+# arm64-sysroot-236（bookworm / glibc 2.36，发布底线 GLIBC≤2.35 靠它）→ arm64-sysroot。
+# 探存在而不是写死名字：换基线只挪目录，不改脚本。**别把顺序倒回来**——那份 2.41 的树
+# 链接期才炸（ld 找不到 /lib/ld-linux-aarch64.so.1），报错离原因隔着几百行编译输出。
+if [ -z "${LITE_SYSROOT:-}" ]; then
+    if [ -d "$HOME/arm64-sysroot-236" ]; then
+        LITE_SYSROOT="$HOME/arm64-sysroot-236"
+    elif [ -d "$HOME/arm64-sysroot" ]; then
+        LITE_SYSROOT="$HOME/arm64-sysroot"
+    fi
+fi
 SYSROOT="${LITE_SYSROOT:-$HOME/arm64-sysroot}"
 JOBS="$(nproc)"
 CLEAN=0
