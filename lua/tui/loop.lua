@@ -1171,7 +1171,7 @@ function M.run(ctx, agent, memory, opts)
 
     if active_proc then active_proc:cancel() end
     -- `#wait` 只是内存里的到期时间，进程走就没了——不用杀、也不落盘（重开不该自己
-    -- 蹦出一条「已等 300s 醒来」，那会像没人按就自己跑起来）。
+    -- 蹦出一条「已等 10s 醒来」，那会像没人按就自己跑起来）。
     pending_wait = nil
     -- 微信守护进程与语音采集循环都活在进程外：本进程退出（quit/shutdown/Ctrl+D）
     -- 不会带走它们——守护进程会继续轮询、语音循环会继续握着麦克风。开着就在这儿

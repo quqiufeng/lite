@@ -37,7 +37,7 @@ function M.parse(text)
     if rest ~= "" and not rest:match("^%s") then return nil end
     rest = trim(rest)
 
-    -- 认**带符号**的数字：`#wait -3` 要夹到 1s 并说出来，不能被当成「等默认 300s、
+    -- 认**带符号**的数字：`#wait -3` 要夹到 1s 并说出来，不能被当成「等默认 10s、
     -- 任务是 -3」——那才是静默失效。顺手吃掉 `30s` / `30秒` 这种写法。
     local want, note
     local num = rest:match("^(%-?%d+)")

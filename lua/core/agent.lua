@@ -1525,7 +1525,7 @@ function M:_loop(text, stream)
                         local proc, perr = self.tools:start_wait(args)
                         if not proc then return "error: " .. tostring(perr) end
                         local out = coroutine.yield({ kind = "proc", proc = proc })
-                        -- 被 Esc 打断时 exit_code=130：如实说没等满，别报「已等 300s」。
+                        -- 被 Esc 打断时 exit_code=130：如实说没等满，别报「已等 10s」。
                         if proc.exit_code == 130 then
                             return "[wait] 已被中断（Esc），本片没等到点。任务：" ..
                                 tostring(args.task or "")

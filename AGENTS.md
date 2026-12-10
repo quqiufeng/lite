@@ -65,7 +65,7 @@ MUST NOT：`python`/`sed -i` 改仓库文件（用 `edit`/`write`）；Chrome/We
   `bash` 去 kill 轮询进程。两条入口共用 `tui/loop.lua:close_modes`，名字表 `core/modes.lua`；
   无 TUI（`--once`/serve）时直说关不了。**`modes` 只管关，没有 `result`/`note`**：收工与否模型自己判断。
 - **等一件现在还没好的东西 = `wait` 工具，不是 `bash sleep`**（真阻塞、不占 turn、Esc/Ctrl+C 中断；
-  默认 300s、上限 `LITE_WAIT_MAX` 600s，夹了会说出来）。**用它不必等人敲命令**：跑几分钟的编译/测试/
+  默认 10s、上限 `LITE_WAIT_MAX` 600s，夹了会说出来）。**用它不必等人敲命令**：跑几分钟的编译/测试/
   转码、`background=true` 起的长活、盯 serve 日志或远端盒子（ssh/`sdb` 轮询）、等文件/端口出现——先
   `bash` 看现状，没好就 `wait` 一片，醒来接着看，好了一句话收工。判据：**后面还有一步要看/要做、只是
   现在还没结果**；跑完就没有下一步的，前台一次跑完更省（别拿它当 sleep）。`task` 写清在等什么（每片

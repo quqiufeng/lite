@@ -406,7 +406,7 @@ function M:schemas()
                     type = "object",
                     properties = {
                         sleep = { type = "integer",
-                            description = "等多少秒，默认 300，上限 600" },
+                            description = "等多少秒，默认 10，上限 600" },
                         task = { type = "string",
                             description = "在监视什么任务（每片原样回显，防多片之后忘了在等什么）" },
                         prompt = { type = "string",
@@ -821,7 +821,10 @@ end
 -- 也**不设判据**：完成没完成由模型照着 prompt 自己看（这是 aa43afe 删掉
 -- monitor 之后唯一值得留的部分——判断在模型手里，外层不猜、不记账、不注入）。
 -- 等多久、要不要再来一片，全部由模型的下一轮决定；Esc 随时中断。
-M.WAIT_SEC = tonumber(os.getenv("LITE_WAIT_SEC") or "") or 300
+-- 默认只给 10s：人肉盯一个正在跑的东西时，「先等一小片再看一眼」远比「闭眼睡
+-- 5 分钟」便宜——等太久会把「已经好了」白白拖成 300s 的延迟（实测：scp 22M 只花
+-- 2.1s，我却连着两片 300s 睡过去）。要长等就显式给 sleep，别让缺省替人决定。
+M.WAIT_SEC = tonumber(os.getenv("LITE_WAIT_SEC") or "") or 10
 M.WAIT_MAX = tonumber(os.getenv("LITE_WAIT_MAX") or "") or 600
 
 -- 归一化 sleep：缺省 WAIT_SEC，夹到 [1, WAIT_MAX]，第二个返回值说明有没有被夹
