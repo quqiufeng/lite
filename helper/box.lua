@@ -311,10 +311,12 @@ end
 -- HOME 之后必须回读屏幕归属：外部 app 孤儿化占着 master 时，桌面照样回
 -- {ok:true, dir=home:}，只报「已回桌面首页」就是假成功（2026-12-10 踩过）。
 ACTIONS.home = function(B, args)
-    local r, err = B.home(args.timeout or 10)
+    local r, err = B.home({ backs = args.backs }, args.timeout or 20)
     if not r then return err end
     local head = "已按 HOME 回桌面首页"
-    if r.stopped then head = head .. "（顺带收掉了占屏的外部 app）" end
+    if r.released then
+        head = head .. string.format("（先发了 %d 次 BACK 让外部 app 自己退，master 已释放）", r.backs or 1)
+    end
     local b, berr = B.brief()
     if not b then return head .. "；但回读状态失败：" .. tostring(berr) end
     return head .. "\n" .. fmt_brief(b) .. "\n" .. fmt_screen(B.screen())

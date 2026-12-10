@@ -341,23 +341,83 @@ end
 -- 把显示器要回来：只走「问桌面要」（view.restore，幂等、不杀任何进程）。
 -- 要不回来时**不替你 restart desktop**——那会掐断正看的画面，得人点头，
 -- 或者调用方自己 box{action="exec", cmd="systemctl restart desktop"}。
+-- ── 让外部 app 自己走，别让桌面去 group_kill ────────────────────────────────
+-- 踩过（2026-12-10，实机走完整回合）：进俄罗斯方块 → box home → 桌面 dri=0、
+-- 屏幕冻在最后一帧（automation 照样回 ok，是假成功）。链路：
+--   HOME 落在 busy 分支 → launcher:stop() → group_kill 按进程组只收掉 sh 包装
+--   进程（launcher.lua:84），luajit(tetris) 掉成 PPID=1 继续攥 master →
+--   launcher:open 收尾的 restore_display 抢不回 master → 失败分支把 yielded
+--   复位成 false，而 win.ren 已被 suspend 销毁成 nil → 之后 view.restore 走
+--   「没 yielded → already」早退、view.yield 走「没 renderer → error」，
+--   两条 automation 通路互相锁死，只剩 systemctl restart desktop。
+-- 所以回桌面前先看 master 归谁：被外部 app 占着就发 BACK 让它自己退（它自己
+-- 会放 master，launcher:open 的收尾就能正常 resume），桌面接回屏幕再按 HOME。
+function M.release_screen(opts, timeout)
+    opts = opts or {}
+    local s, err = M.screen(timeout)
+    if not s then return nil, err end
+    if s.ok then return { ok = true, already = true, before = s } end
+    if s.master == "none" then
+        -- 没人持 master：桌面自己卡在 yielded（就是上面那条死锁），没有 app 可退。
+        -- 这时硬发 BACK 只会落到别的窗口上，直接报给调用方。
+        return { ok = false, before = s, why = "master 空、桌面 dri=0：桌面自己卡住，没有 app 可退" }
+    end
+    if s.master_pid and s.master_pid == s.desktop then
+        return { ok = false, before = s, why = "master 在桌面手里但 dri=0（奇怪状态，别乱发键）" }
+    end
+    local backs = math.max(1, math.floor(tonumber(opts.backs) or 6))
+    for i = 1, backs do
+        M.keybd({ cmd = "key", name = "BACK" }, 6)
+        os.execute("sleep 1")
+        local now = M.screen(timeout)
+        if now and now.ok then
+            return { ok = true, released = true, before = s, after = now, backs = i }
+        end
+    end
+    local after = M.screen(timeout) or s
+    return { ok = false, before = s, after = after, backs = backs,
+        why = string.format("发了 %d 次 BACK，外部 app 还占着 master（它不认 BACK？）", backs) }
+end
+
 function M.fixscreen(timeout)
     local before, berr = M.screen(timeout)
     if not before then return nil, berr end
     if before.ok then return { ok = true, already = true, before = before } end
+    -- 外部 app 占着 master 时 view.restore 必然抢不回来（resume 要 master），
+    -- 先让它自己退；只有「master 空、桌面 yielded 卡住」才轮到 view.restore。
+    local rel
+    if before.master ~= "none" then
+        rel = M.release_screen(nil, timeout)
+        if rel and rel.ok then
+            return { ok = true, fixed = true, via = "back", before = before, after = rel.after }
+        end
+    end
     M.desktop({ cmd = "click", id = "view.restore" }, timeout or 10)
     local after = M.screen(timeout)
     if after and after.ok then
-        return { ok = true, fixed = true, before = before, after = after }
+        return { ok = true, fixed = true, via = "restore", before = before, after = after }
     end
-    return { ok = false, before = before, after = after or before }
+    return { ok = false, before = before, after = after or before, back = rel and rel.why or nil }
 end
 
--- 回桌面首页（外部 app 占屏也管用：桌面会先收掉它）
-function M.home(timeout)
-    local r, err = M.desktop({ cmd = "key", name = "HOME" }, timeout or 10)
+-- 回桌面首页：外部 app 占着屏时**先让它自己退**，再按 HOME。
+-- 顺序不能反（2026-12-10 实机）：HOME 一落到 busy 分支就走 launcher:stop()，
+-- group_kill 收不掉 app 本体（孤儿继续持 master），桌面 resume 抢不回 → 死锁。
+function M.home(opts, timeout)
+    opts = opts or {}
+    timeout = timeout or 10
+    local rel, rerr = M.release_screen(opts, timeout)
+    if not rel then return nil, "回桌面失败（读不到屏幕归属）：" .. tostring(rerr) end
+    if not rel.ok then
+        -- 外部 app 清不掉就别按 HOME：按了只会把桌面推进「yielded=false 且
+        -- win.ren=nil」的死锁里，比现在更难救。宁可原样报错。
+        return nil, "回桌面失败：" .. tostring(rel.why)
+    end
+    local r, err = M.desktop({ cmd = "key", name = "HOME" }, timeout)
     if not r then return nil, "HOME 发不出去：" .. tostring(err) end
     if r.ok == false then return nil, "HOME 被拒：" .. tostring(r.error) end
+    r.released = rel.released or nil
+    r.backs = rel.backs
     return r
 end
 
