@@ -25,6 +25,25 @@
 --   浏览器       → /root/cdp/cdp_do.lua（零依赖 CDP 执行器，端口 9222）
 --   遥控键       → /tmp/keybd.sock（一行 JSON 一问一答）
 --
+-- ── socket 是 app 自己开的，本插件只是客户端（2026-12-10 实测确认）─────────────
+-- 每个 socket 的生命周期 = 那个 app 进程的生命周期：app 起来才 listen，进程退出就没了。
+--   /tmp/desktop-automation.sock       桌面 app，常驻 → 基本一直在
+--   /tmp/native-reader-automation.sock 阅读器 → /opt/reader/box-launch.sh:6
+--   /tmp/play.sock                     播放器 → /opt/player/play.sh:50
+--                                      （SOCK=${SOCK:-/tmp/play.sock}，随进程消失）
+--
+-- 所以「先起 app、再发控制命令」，反过来必然失败：
+--   box{action="play", cmd="pause"}   没在播 → __SOCKERR__ connect
+--   box{action="reader"}              阅读器没起 → __SOCKERR__ connect
+-- `__SOCKERR__ connect` 一律读作「这个 app 现在没跑」，不是「转发层坏了」、也不是
+-- 「socket 死了」——早前就把 socat 缺失误读成 socket 已死，别再犯。
+--
+-- 谁来起 app（这两个才是启动器，其余都是对已跑 app 的控制）：
+--   播放器 ← box{action="movie", path="…"}   （起片即起播放器，盒子屏幕上可见、会占全屏）
+--   阅读器 ← box{action="book", cmd="open", path="…"}
+-- 不要为了「让 play 有东西可控制」去偷偷起播放器：那是会占满 2560×1440 屏的可见副作用，
+-- 得是用户明确要的，不能当副作用顺手做。
+--
 -- 判据（automation.lua）：外部 app（阅读器/播放器）占屏时 busy=true，此时只有
 -- 「返回」还能用，其余会回 busy —— 先收掉它再操作桌面。
 
@@ -36,19 +55,19 @@ local function lib(env)
     return f()
 end
 
--- 不需要电视的动作：shot/exec 只是读盒子自己的 framebuffer / 跑远端命令，
--- 电视开不开都不影响结果，硬去开电视纯属多余动作（用户口径：截图又不用开电视）。
--- browser/book/keybd/call 同理：CDP 截图、读正文、查遥控守护、调 call 原语都不经过
--- HDMI 那一路，先开电视只会让「查一眼」变成「等电视醒」。
-local TV_FREE = { shot = true, exec = true, browser = true, book = true, keybd = true, call = true }
-
--- 前置检查：盒子画面走 HDMI2 进电视，所以要看画面/发键之前先把电视开好、确认可操作、
--- 信号切到 HDMI2（helper/lib/sdb.lua）。这一步是硬门槛：没过就不执行动作，
--- 不然「发了键但没人看见」的静默失败最难查。TV_FREE 里的动作不做检查；
--- 排错时 args.no_tv_check=true 一律跳过。
+-- 电视前置检查：**默认不开**，只有显式 args.tv=true 才做（默认关是踩过坑改的）。
+--
+-- 原来的写法是「每个 action 前先 sdb.ensure：开 Sony 电视 + 切 HDMI2」，前提是
+-- 「盒子画面走 HDMI2 进那台电视」。2026-12-10 用 EDID 验了，前提是错的：
+--   盒子 x96x3 的 card0-HDMI-A-1 EDID manufacturer = 09d1 → BNQ(BenQ) 显示器；
+--   那台 Sony(192.168.1.110) 屏态 Asleep、输入源「非HDMI」，盒子画面根本不过去。
+-- 于是每次 box state/key 都把客厅电视点亮一次，纯属白烧，还把「看一眼」拖成
+-- 「等电视醒」。电视只在人要真在那块屏上看东西时才需要，那是显式请求，不该是默认。
+--
+-- 保留能力但降级成 opt-in：args.tv=true → sdb.ensure（开电视/切 HDMI2），
+-- 失败只 WARN 不拦动作（键该发，盒子照跑）；args.tv_port 仍可指定口。
 local function tv_gate(args, env)
-    if args.no_tv_check then return nil end
-    if TV_FREE[args.action or ""] then return nil end
+    if args.no_tv_check or not args.tv then return nil end
     local dir = (env and env.helper_dir) and (env.helper_dir .. "/lib") or "helper/lib"
     local f, e = loadfile(dir .. "/sdb.lua")
     if not f then return "sdb 库载入失败：" .. tostring(e) end
@@ -57,8 +76,8 @@ local function tv_gate(args, env)
     local gok, rep, changed = S.ensure{ port = tonumber(args.tv_port) or S.want_port }
     if not gok then
         local why = tostring(rep):gsub("^电视没就绪：", "")
-        return "电视没就绪，box 不执行：" .. why
-            .. "\n（先 sdb{action=\"ensure\"} 或手动开电视；排错可加 no_tv_check=true）"
+        -- 电视没开成不再是硬门槛：动作照做，说清画面在哪看
+        return nil, "注：电视没开成（" .. why .. "），动作照发，画面请看盒子自己的显示器。\n"
     end
     if changed and #changed > 0 then
         return nil, "电视：" .. table.concat(changed, "、") .. " → HDMI" .. tostring(rep.port) .. "\n"
@@ -130,7 +149,40 @@ local function format_cdp(out)
     return out
 end
 
+-- 拉回 + 缩图，三个截图落点（shot / browser shot / book capture）共用一处：
+-- 分开写必然有一条忘了缩，然后「为什么同一张图有时 570KB 有时 200KB」。
+-- 返回 local_path, note；note 是给人看的一句（缩放前后尺寸或没缩的原因）。
+local function pull_and_shrink(B, remote, local_path, width)
+    local p, sz = B.pull(remote, local_path)
+    if not p then return nil, sz end
+    local _, note = B.shrink(p, width)
+    local f = io.open(p, "rb")
+    local bytes = 0
+    if f then bytes = f:seek("end") or 0; f:close() end
+    local parts = { string.format("%d 字节", bytes > 0 and bytes or (tonumber(sz) or 0)) }
+    if note then parts[#parts + 1] = note end
+    return p, table.concat(parts, "，")
+end
+
 local ACTIONS = {}
+
+-- 本机网段 + 由它拼出来的盒子/电视地址。盒子/电视都是 DHCP，换网段时先跑这个看
+-- 「现在拼成了什么」，比猜「是不是盒子没起」快（ping 不通先怀疑地址，再怀疑 app）。
+ACTIONS.net = function(B, args, env)
+    local dir = (env and env.helper_dir) and (env.helper_dir .. "/lib") or "helper/lib"
+    local f = loadfile(dir .. "/lanip.lua")
+    local lanip = f and select(2, pcall(f))
+    if type(lanip) ~= "table" then return "lanip.lua 载入失败，看 " .. dir .. "/lanip.lua" end
+    local sip = loadfile(dir .. "/sdb.lua")
+    local S = sip and select(2, pcall(sip))
+    local tv_last = (type(S) == "table" and S.TV_LAST) or 110
+    local box_last = B.BOX_LAST or 125
+    return lanip.info({
+        { name = "盒子", last = box_last, fallback = "x96x3" },
+        { name = "电视", last = tv_last,  fallback = "192.168.1.110:5555" },
+    }) .. "\n实际用：" .. tostring(B.host) .. "（盒子）／" .. tostring(type(S) == "table" and S.host or "?") .. "（电视）"
+        .. "\n（覆盖：LITE_LAN_IP / LITE_BOX_HOST / LITE_BOX_LAST / LITE_TV_HOST / LITE_TV_LAST）"
+end
 
 -- 一句话说清「屏幕上是什么」，给微信这种窄屏看
 ACTIONS.state = function(B)
@@ -216,6 +268,7 @@ ACTIONS.select = function(B, args)
 end
 
 -- 截图 + 拉回本机，返回本地路径（图片可直接 read）
+-- 走 DRM plane（grabplane）截全屏，不依赖盒子上有 app 应答 socket。
 ACTIONS.shot = function(B, args, env)
     local out = args.out
     if not out or out == "" then
@@ -226,9 +279,19 @@ ACTIONS.shot = function(B, args, env)
     local app = args.app or "desktop"
     local p, err = B.capture(app, nil, out)
     if not p then return "截图失败：" .. tostring(err) end
-    return "截图 -> " .. p .. "（read 这个路径看图）"
+    -- 缩在本机拉回之后：盒子原图 2560x1440，read 看图按像素面积计 token。
+    -- width=0 保留原图（要看清小字时用），缺省走 LITE_BOX_SHOT_WIDTH(1100)。
+    local _, note = B.shrink(p, args.width)
+    local f = io.open(p, "rb")
+    local bytes = 0
+    if f then bytes = f:seek("end") or 0; f:close() end
+    local head = string.format("截图 -> %s（%d 字节", p, bytes)
+    if note then head = head .. "，" .. note end
+    return head .. "；read 这个路径看图）"
 end
 
+-- 控制已在跑的阅读器（socket 由 /opt/reader/box-launch.sh:6 建，阅读器退了就没）。
+-- 阅读器没起时这里只回「阅读器没应答」；要起它用 action="book", cmd="open"。
 ACTIONS.reader = function(B, args)
     local cmd = args.cmd or "state"
     if cmd == "open" then
@@ -248,6 +311,9 @@ ACTIONS.reader = function(B, args)
     return ok and enc or tostring(r)
 end
 
+-- 控制**已在播**的播放器（socket 由 play.sh:50 建，进程退了就没）。
+-- 播放器没起时不要在这里 auto-start：起片请用 action="movie"（那是会占屏的可见副作用，
+-- 得是用户要的，不能由一次 status 顺手带出来）。
 ACTIONS.play = function(B, args)
     local cmd = args.cmd or "status"
     if args.seconds then cmd = cmd .. " " .. tostring(args.seconds) end
@@ -356,9 +422,9 @@ ACTIONS.browser = function(B, args)
         local stamp = os.date("%Y%m%d-%H%M%S")
         local local_path = (args.out and args.out ~= "") and args.out
             or (os.getenv("HOME") or "/tmp") .. "/box-web-" .. stamp .. ".png"
-        local p, sz = B.pull(remote, local_path)
-        if not p then return "截图出了但拉回失败：" .. tostring(sz) end
-        return string.format("已截网页并拉回本机：%s（%d 字节，可直接 read）", p, sz)
+        local p, note = pull_and_shrink(B, remote, local_path, args.width)
+        if not p then return "截图出了但拉回失败：" .. tostring(note) end
+        return string.format("已截网页并拉回本机：%s（%s，可直接 read）", p, tostring(note))
     end
     return "browser 不认 " .. tostring(cmd) .. "；可用: pages|open|js|text|shot"
 end
@@ -402,8 +468,8 @@ ACTIONS.book = function(B, args)
         local stamp = os.date("%Y%m%d-%H%M%S")
         local local_path = (args.out and args.out ~= "" and args.out)
             or ((os.getenv("HOME") or "/tmp") .. "/box-book-" .. stamp .. ".png")
-        local p, sz = B.pull(remote, local_path)
-        if p then return string.format("%s\n已拉回本机：%s（%d 字节）", out, p, sz) end
+        local p, note = pull_and_shrink(B, remote, local_path, args.width)
+        if p then return string.format("%s\n已拉回本机：%s（%s）", out, p, tostring(note)) end
         return out .. "\n（拉回失败，盒子上的图在 " .. remote .. "；没出图就看 out 是不是写成了盒子路径）"
     end
     return out
@@ -423,7 +489,7 @@ local SCHEMA = {
             action = {
                 type = "string",
                 enum = { "state", "full", "list", "key", "click", "select", "shot", "reader", "book",
-                    "browser", "play", "movie", "keybd", "call", "exec" },
+                    "browser", "play", "movie", "keybd", "call", "exec", "net" },
                 description = "要执行的动作（默认 state）",
             },
             name = { type = "string",
@@ -447,10 +513,15 @@ local SCHEMA = {
             seconds = { type = "number", description = "play seek: 秒数；movie: 播放时长" },
             delta = { type = "number", description = "play vol/seek / keybd: 相对量，如 -10" },
             out = { type = "string", description = "shot/browser shot/book capture: 本地输出 png 路径（默认 ~/box-*.png）" },
-            app = { type = "string", description = "shot: desktop(默认) 或 reader" },
+            width = { type = "number",
+                description = "shot/browser shot/book capture: 拉回本机后缩到这个宽度再交给 read（默认 "
+                    .. "LITE_BOX_SHOT_WIDTH=1100；给 0 = 保留盒子原图 2560x1440，只在要看小字时用）。"
+                    .. "read 看图按像素面积计 token，原图一张等于十几张缩图的成本。" },
+            app = { type = "string", description = "shot: 仅 grabplane 缺失时的退路才用（desktop/reader）；正常走 DRM plane 截全屏" },
             timeout = { type = "number", description = "远端超时秒（exec 默认 20，book 默认 60，browser 默认 30-45）" },
-            no_tv_check = { type = "boolean", description = "排错用：跳过电视前置检查（默认每次先 sdb ensure：开电视 + 确认可操作 + 信号在 HDMI2）" },
-            tv_port = { type = "number", description = "电视 HDMI 口号，默认 2" },
+            tv = { type = "boolean", description = "要不要顺手开 Sony 电视并切到 HDMI2（默认 false：盒子画面接的是 BenQ 显示器，不碰电视）" },
+            no_tv_check = { type = "boolean", description = "兼容旧调用：等价于 tv=false，可省略" },
+            tv_port = { type = "number", description = "tv=true 时切哪个 HDMI 口，默认 2" },
         },
         required = { "action" },
     },

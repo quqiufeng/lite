@@ -4,11 +4,13 @@
 --   /tmp/desktop-automation.sock      桌面：JSON  {"cmd":"brief|state|list|click|key|call"}
 --   /tmp/native-reader-automation.sock 阅读器：JSON {"cmd":"ping|list|state|click|call"}
 --   /tmp/play.sock                    播放器：**纯文本** status|pause|resume|vol ±N|seek N|quit
--- 三类都是「一行去一行回」，所以只用一条 python 转发脚本，不复刻协议。
+-- 三类都是「一行去一行回」，所以只用一条 luajit 转发脚本，不复刻协议。
 --
--- 为什么用 python3 而不是 socat/nc：盒子上两个都没装（走过一次弯路：把"socat 缺失"
--- 读成了"socket 已死"）。python3 是盒子上现成的，socket 模块直接可用。
--- 为什么把脚本先落到 /tmp 再调用、而不是每次 `python3 -c`：ssh 会把命令串交给远端
+-- 为什么用 luajit + FFI：盒子本来就有 luajit（M.luajit() 就是找它），AF_UNIX 的
+-- socket/connect/send/recv 四个 libc 符号就够，不必依赖盒子上有 python3。
+-- （早先版本用的是 python3 —— 当时 socat/nc 都没装，走过一次弯路：把"socat 缺失"
+-- 读成了"socket 已死"。2026-12-10 换成 luajit，v2→v3。）
+-- 为什么把脚本先落到 /tmp 再调用、而不是每次 `luajit -e`：ssh 会把命令串交给远端
 -- shell 再解析一遍，嵌套引号在 JSON 载荷上必踩坑。落一次盘，之后只传裸路径。
 --
 -- 全部操作走 ssh（免密已配好）。主机名可用 LITE_BOX_HOST 覆盖。
@@ -17,48 +19,101 @@ local cjson = require("cjson")
 
 local M = {}
 
-M.host = os.getenv("LITE_BOX_HOST") or "x96src"
+-- 盒子地址：**本机 IP 前三段 + .125**，每次现拼（见 lanip.lua）。
+--
+-- 历史坑，别退回去写死主机名：
+--   盒子从 192.168.1.121（x96src）挪到 .125（x96x3/sm1），别名 x96src 指向的 .121
+--   已 No route to host，症状是 "no luajit/ssh on x96src"——看着像盒子缺 luajit，
+--   其实是主机名失效。而写死 "192.168.1.125" 也不牢：路由重启换网段就全废。
+-- 所以只记末段 125，前三段跟本机走。LITE_BOX_HOST 整串覆盖（远端跨网段调试用）。
+local function li()
+    local src = ((debug.getinfo(1, "S") or {}).source or ""):gsub("^@", "")
+    local dir = src:match("^(.*)/[^/]+$") or "helper/lib"
+    local f = loadfile(dir .. "/lanip.lua")
+    if not f then return nil end
+    local ok, mod = pcall(f)
+    return ok and mod or nil
+end
+local lanip = li()
+M.BOX_LAST = tonumber(os.getenv("LITE_BOX_LAST") or 125)
+M.host = os.getenv("LITE_BOX_HOST") or (lanip and lanip.host(M.BOX_LAST)) or "x96x3"
+
+-- 裸 IP 拿不到 ~/.ssh/config 别名里的登录参数（Host x96x3 段里有 User root +
+-- IdentityFile），不补的话 ssh 会用本机用户名 quqiufeng 去试，回 Permission
+-- denied (publickey)——看着像盒子没开 ssh，其实是用户名不对（2026-12-10 踩）。
+-- 所以登录参数在这里显式带上，主机名/裸 IP 两条路都能走。
+M.user = os.getenv("LITE_BOX_USER") or "root"
+M.key = os.getenv("LITE_BOX_KEY") or ((os.getenv("HOME") or "") .. "/.ssh/id_ed25519")
+M.target = M.user .. "@" .. M.host
+-- 注意：M.ssh_opts 在下面 shq() 定义之后才装配（这里引 shq 会是 nil）。
 M.DESKTOP = "/tmp/desktop-automation.sock"
 M.READER = "/tmp/native-reader-automation.sock"
 M.PLAY = "/tmp/play.sock"
 
-local PY_PATH = "/tmp/lite-box-sock.py"
+local LUA_PATH = "/tmp/lite-box-sock.lua"
 
 -- 一行去一行回。不要在这里加单引号：脚本要能被外层 shell 安全包裹。
--- 第一行是版本戳：盒子上可能留着旧脚本，ensure_py 靠它判断要不要覆盖
+-- 第一行是版本戳：盒子上可能留着旧脚本，ensure_lua 靠它判断要不要覆盖
 -- （只判 test -s 会被旧版本卡住，改完不生效——踩过一次）。
-local PY_VER = "lite-box-sock v2"
-local PY = [[
-# lite-box-sock v2
-import socket, sys
-p = sys.stdin.read()
-try:
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(float(sys.argv[2]) if len(sys.argv) > 2 else 8.0)
-    s.connect(sys.argv[1])
-except OSError as e:
-    # 缺 socket ≠ 协议错：单独给哨兵，别让调用方看见 traceback
-    sys.stdout.write("__SOCKERR__ " + type(e).__name__)
-    sys.exit(0)
-try:
-    s.sendall((p.strip() + "\n").encode())
-    b = b""
-    while b"\n" not in b:
-        d = s.recv(65536)
-        if not d:
-            break
-        b += d
-except OSError as e:
-    sys.stdout.write("__SOCKERR__ " + type(e).__name__)
-    sys.exit(0)
-s.close()
-sys.stdout.write(b.decode("utf-8", "replace"))
+-- 为什么不 python：盒子本来就有 luajit（本文件下面的 M.luajit() 就在用它跑脚本），
+-- 而 AF_UNIX + send/recv 用 FFI 三十行就够，省掉「盒子上必须有 python3」这条隐式依赖、
+-- 也省掉解释器启动。v2(python) → v3(luajit) 是纯等价替换：同样「一行去一行回」，
+-- 同样 __SOCKERR__ 哨兵，多的是 SO_RCVTIMEO（v2 靠 settimeout，v3 靠 setsockopt，
+-- 否则 app 不该答时会挂到外层 ssh 的 timeout 才断）。
+-- 外层 [[ ]] 会被内层 ffi.cdef[[ ]] 提前截断，所以用 [==[ ]==]。
+local LUA_VER = "lite-box-sock v3"
+local LUA = [==[
+-- lite-box-sock v3
+local ffi = require("ffi")
+ffi.cdef[[
+typedef unsigned short sa_family_t;
+struct sockaddr_un { sa_family_t sun_family; char sun_path[108]; };
+struct timeval { long tv_sec; long tv_usec; };
+int socket(int, int, int);
+int connect(int, const void *, unsigned int);
+long send(int, const void *, unsigned long, int);
+long recv(int, void *, unsigned long, int);
+int setsockopt(int, int, int, const void *, unsigned int);
+int close(int);
 ]]
+local AF_UNIX, SOCK_STREAM = 1, 1
+local SOL_SOCKET, SO_RCVTIMEO = 1, 20
+local path = arg[1] or "/tmp/desktop-automation.sock"
+local sec = tonumber(arg[2]) or 8
+local fd = ffi.C.socket(AF_UNIX, SOCK_STREAM, 0)
+if fd < 0 then io.write("__SOCKERR__ socket") return end
+local sa = ffi.new("struct sockaddr_un")
+sa.sun_family = AF_UNIX
+ffi.copy(sa.sun_path, path)
+if ffi.C.connect(fd, ffi.cast("const void *", sa), ffi.sizeof("struct sockaddr_un")) ~= 0 then
+    io.write("__SOCKERR__ connect") return
+end
+local tv = ffi.new("struct timeval", math.floor(sec), 0)
+ffi.C.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, tv, ffi.sizeof("struct timeval"))
+local msg = (io.read("*a") or ""):gsub("^%s+", ""):gsub("%s+$", "") .. "\n"
+ffi.C.send(fd, msg, #msg, 0)
+local buf = ffi.new("char[65536]")
+local out = {}
+while true do
+    local n = ffi.C.recv(fd, buf, 65536, 0)
+    if n <= 0 then break end
+    local chunk = ffi.string(buf, n)
+    out[#out + 1] = chunk
+    if chunk:find("\n", 1, true) then break end
+end
+ffi.C.close(fd)
+io.write(table.concat(out))
+]==]
 
 local function shq(s)
     s = tostring(s or "")
     return "'" .. s:gsub("'", "'\\''") .. "'"
 end
+
+-- ssh 登录参数：显式 user + key，裸 IP 与别名走同一条路（见上面 M.target 的注释）。
+M.ssh_opts = string.format(
+    "-o BatchMode=yes -o ConnectTimeout=6 -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -i %s",
+    shq(M.key))
 
 -- 跑远端命令。stdin_data 走临时文件重定向（io.popen 不能同时喂 stdin 和读 stdout）。
 local function ssh(remote_cmd, stdin_data, timeout)
@@ -71,8 +126,8 @@ local function ssh(remote_cmd, stdin_data, timeout)
         f:close()
         redir = " < " .. shq(tf)
     end
-    local cmd = string.format("timeout %d ssh -o BatchMode=yes -o ConnectTimeout=6 %s %s%s 2>&1",
-        timeout, shq(M.host), shq(remote_cmd), redir)
+    local cmd = string.format("timeout %d ssh %s %s %s%s 2>&1",
+        timeout, M.ssh_opts, shq(M.target), shq(remote_cmd), redir)
     local p = io.popen(cmd, "r")
     local out = p and p:read("*a") or ""
     if p then p:close() end
@@ -82,29 +137,30 @@ end
 
 M.ssh = ssh
 
-local py_ready = false
+local lua_ready = false
 
-local function ensure_py()
-    if py_ready then return true end
+local function ensure_lua()
+    if lua_ready then return true end
     -- 判版本戳而不是判存在：旧脚本留在 /tmp 会让新逻辑静默失效
-    local chk = ssh("head -1 " .. PY_PATH .. " 2>/dev/null")
-    if not chk:find(PY_VER, 1, true) then
-        ssh("cat > " .. PY_PATH, PY)
-        local again = ssh("head -1 " .. PY_PATH .. " 2>/dev/null")
-        if not again:find(PY_VER, 1, true) then
+    local chk = ssh("head -1 " .. LUA_PATH .. " 2>/dev/null")
+    if not chk:find(LUA_VER, 1, true) then
+        ssh("cat > " .. LUA_PATH, LUA)
+        local again = ssh("head -1 " .. LUA_PATH .. " 2>/dev/null")
+        if not again:find(LUA_VER, 1, true) then
             error("box: 无法在 " .. M.host .. " 落转发脚本（ssh 不通？）: " .. chk:sub(1, 200))
         end
     end
-    py_ready = true
+    lua_ready = true
     return true
 end
 
 -- 给 socket 发一行文本（JSON 或纯文本都行），解回一行 JSON。
 -- 返回 table, err
 function M.line(sock, text, timeout)
-    local oke = pcall(ensure_py)
-    if not oke then return nil, "no python3/ssh on " .. M.host end
-    local out = ssh(string.format("python3 %s %s %d", PY_PATH, sock, timeout or 8), text, (timeout or 8) + 12)
+    local oke = pcall(ensure_lua)
+    if not oke then return nil, "no luajit/ssh on " .. M.host end
+    local out = ssh(string.format("%s %s %s %d", M.luajit(), LUA_PATH, sock, timeout or 8),
+        text, (timeout or 8) + 12)
     out = tostring(out or ""):gsub("%s+$", "")
     local sockerr = out:match("__SOCKERR__%s+(%S+)")
     if sockerr then
@@ -218,8 +274,8 @@ end
 function M.pull(remote, local_path)
     local dir = local_path:match("^(.*)/[^/]+$")
     if dir and dir ~= "" then os.execute("mkdir -p " .. shq(dir) .. " 2>/dev/null") end
-    local cmd = string.format("timeout 25 scp -q -o BatchMode=yes %s %s 2>&1",
-        shq(M.host .. ":" .. remote), shq(local_path))
+    local cmd = string.format("timeout 25 scp -q %s %s %s 2>&1",
+        M.ssh_opts, shq(M.target .. ":" .. remote), shq(local_path))
     local p = io.popen(cmd, "r")
     local out = p and p:read("*a") or ""
     if p then p:close() end
@@ -231,10 +287,11 @@ function M.pull(remote, local_path)
     return local_path, sz
 end
 
--- 截图：app.capture 在盒子上出图，再 scp 拉回本机（read 只能看本地图）
-function M.capture(app, remote, local_path)
+-- 截图（旧路）：app.capture 在盒子上出图，再 scp 拉回本机。
+-- 只留作 grabplane 不在时的退路：它要求盒子上有 app 应答 automation socket，
+-- 屏上没应用（或应用卡住）就截不到。
+function M.capture_app(app, remote, local_path)
     remote = remote or "/tmp/lite-box-shot.png"
-    local sock = (app == "reader") and M.READER or M.DESKTOP
     local r, err
     if app == "reader" then
         r, err = M.reader({ cmd = "call", fn = "capture", args = { path = remote } })
@@ -246,6 +303,129 @@ function M.capture(app, remote, local_path)
     local p, perr = M.pull(remote, local_path)
     if not p then return nil, perr end
     return p
+end
+
+-- 截图（主路）：grabplane 直读 KMS plane，落盘即 PNG。
+--
+-- 为什么不用 app.capture：那条要盒子上有 app 应答 socket；grabplane 只认 DRM，
+-- 没有 X / 没有 Wayland / 没有合成器也能出图（盒子就是纯 tty：
+-- XDG_SESSION_TYPE=tty，/tmp/.X11-unix 空，grim 报 failed to create display）。
+-- 为什么不用 /dev/fb0：KMS 直出的应用（mpv 等）不更新 fbdev，读出来是均匀纯色
+-- （实测 YMIN=YMAX=YAVG=225、SATMAX=3，看着像"截图成功"其实全空）。
+--
+-- 新版 grabplane 自己拼 PNG（源码 ~/kernel/tools/chrome3/grabplane.c：compress2
+-- 一次就落盘），所以这里**不再过 ffmpeg**：旧路要先吐 /tmp/plane.raw 再转，纯属
+-- 多一次全画幅拷贝 + 一个外部依赖。
+-- 用法 `grabplane [card] [out.png|out.raw]`：第二个参数就是输出路径，按扩展名定格式，
+-- 所以截图路径可以直接传给盒子，不必再写死在 /tmp/plane.raw。
+-- 认正式名而不是某个临时名（曾短暂叫 grabplane-new）：装机换的就是这个名字，
+-- 指着 new 的话它一被清掉，截图会静默退回 socket 路。
+M.GRABPLANE = os.getenv("LITE_BOX_GRABPLANE") or "/opt/drm/grabplane-aarch64"
+
+local function capture_grabplane(png, local_path)
+    -- 第一行先探在不在：不在就是"这盒子没装"，交给 M.capture 退回 socket 路，
+    -- 别把"没装"和"截失败"混成一个错误（排错时这俩结论完全不同）。
+    local script = table.concat({
+        "set -e",
+        "if [ ! -x " .. shq(M.GRABPLANE) .. " ]; then echo __NO_GRABPLANE__; exit 0; fi",
+        "rm -f " .. shq(png),
+        "o=$(" .. shq(M.GRABPLANE) .. " /dev/dri/card0 " .. shq(png) .. " 2>&1) || { printf '%s\\n' \"$o\"; exit 1; }",
+        "printf '%s\\n' \"$o\"",
+        -- PNG 魔数验收：不认这个就没法 read，等于没截到（比看文件大小靠谱，
+        -- 纯色画面也能压得很小，但字节头一定是 89504e47）
+        "m=$(od -An -tx1 -N4 " .. shq(png) .. " 2>/dev/null | tr -d ' \\n' || true)",
+        "if [ \"$m\" != 89504e47 ]; then echo 'grabplane: 没写出 PNG（这版可能只吐 raw）'; exit 2; fi",
+        "echo PNG_OK",
+    }, "; ")
+    local out = ssh(script, nil, 60) or ""
+    if out:find("__NO_GRABPLANE__", 1, true) then return nil, "missing" end
+    if out:find("PNG_OK", 1, true) then return M.pull(png, local_path) end
+    return nil, out:gsub("%s+$", "")
+end
+
+-- 主路 0：盒子自带的 /root/shot.sh —— 它自己按「屏幕现在归谁」分档
+-- （desktop 在跑 → app.capture；没人占屏 → grabplane；外部 app 持 master → 报错+列持有者）。
+-- 为什么让脚本自己挑，而不是我们在这边挑：master 归属是**运行时**信息，只有盒子当场知道；
+-- 这边先猜 grabplane 就会踩 EACCES —— 实测 desktop 交出显示器时 grabplane 抢不到 master，
+-- 而 shot.sh 那档会先问 desktop 要图，照样成功（旧实现此时直接假失败）。
+-- 判据只能是退出码 + PNG 魔数：shot.sh 成功时 stderr 也会打「desktop 已交出显示器…」，
+-- 那行看着像失败，其实是它从中档退到后档的过程话。
+M.SHOT_SH = os.getenv("LITE_BOX_SHOT_SH") or "/root/shot.sh"
+
+local function capture_shotsh(png, local_path)
+    local script = table.concat({
+        "set -e",
+        "if [ ! -x " .. shq(M.SHOT_SH) .. " ]; then echo __NO_SHOTSH__; exit 0; fi",
+        "rm -f " .. shq(png),
+        "o=$(sh " .. shq(M.SHOT_SH) .. " " .. shq(png) .. " 2>&1) || { printf '%s\\n' \"$o\"; exit 1; }",
+        "printf '%s\\n' \"$o\"",
+        "m=$(od -An -tx1 -N4 " .. shq(png) .. " 2>/dev/null | tr -d ' \\n' || true)",
+        "if [ \"$m\" != 89504e47 ]; then echo 'shot.sh: 没写出 PNG'; exit 2; fi",
+        "echo PNG_OK",
+    }, "; ")
+    local out = ssh(script, nil, 60) or ""
+    if out:find("__NO_SHOTSH__", 1, true) then return nil, "missing" end
+    if out:find("PNG_OK", 1, true) then return M.pull(png, local_path) end
+    return nil, out:gsub("%s+$", "")
+end
+
+-- 缩图：read 看图按**像素面积**计 token，盒子原图 2560x1440（~570KB）等于白烧。
+-- 只缩本机拉回来的那份（盒子上的原图不动，它可能还要给人看）。
+-- 缩不了不算失败：保留原图并说明，别让一次 resize 把截图弄丢。
+M.SHOT_WIDTH = tonumber(os.getenv("LITE_BOX_SHOT_WIDTH") or 1100)
+
+local function png_dims(path)
+    local f = io.open(path, "rb")
+    if not f then return nil end
+    local hdr = f:read(33) or ""
+    f:close()
+    if #hdr < 24 then return nil end
+    local w, h = 0, 0
+    for i = 17, 20 do w = w * 256 + hdr:byte(i) end
+    for i = 21, 24 do h = h * 256 + hdr:byte(i) end
+    if w <= 0 or h <= 0 then return nil end
+    return w, h
+end
+
+function M.shrink(path, width)
+    local w = tonumber(width)
+    if w == nil then w = M.SHOT_WIDTH end
+    if not w or w <= 0 then return path, nil end -- 0 = 不缩（要原图时给 0）
+    local mod
+    local ok, m = pcall(require, "ffi.image")
+    if ok and type(m) == "table" and m.available and m.available() then mod = m end
+    if not mod then return path, "liblite_image 不可用，保留原图" end
+    local before_w, before_h = png_dims(path)
+    if before_w and before_w <= w then
+        return path, string.format("%dx%d 已不宽于 %d，未缩", before_w, before_h, w)
+    end
+    local tmp = path:gsub("%.png$", "") .. ".small.png"
+    local sok, serr = mod.resize(path, tmp, w, 0, false)
+    if not sok then
+        os.remove(tmp)
+        return path, "缩放失败：" .. tostring(serr)
+    end
+    os.remove(path)
+    os.rename(tmp, path)
+    local aw, ah = png_dims(path)
+    return path, string.format("%sx%s → %sx%s", tostring(before_w or "?"), tostring(before_h or "?"),
+        tostring(aw or "?"), tostring(ah or "?"))
+end
+
+-- 截图优先级：shot.sh（分档最全）→ grabplane（自读 KMS plane）→ app socket（保旧行为）。
+-- 顺序本身就是判据：README/AGENTS 里那条「别先猜 grabplane」说的就是这。
+function M.capture(app, remote, local_path)
+    local png = remote or "/tmp/lite-box-shot.png"
+    local p, err = capture_shotsh(png, local_path)
+    if p then return p end
+    local shot_err = err
+    local p2, err2 = capture_grabplane(png, local_path)
+    if p2 then return p2 end
+    if shot_err == "missing" and err2 == "missing" then
+        return M.capture_app(app, remote, local_path)
+    end
+    if err2 ~= "missing" then return nil, "grabplane 截图失败：" .. tostring(err2) end
+    return nil, "shot.sh 截图失败：" .. tostring(shot_err)
 end
 
 -- 用 /root/play.sh 起片（-d 后台）。路径可以是 NAS 上的 dav 路径，不落地直连播。

@@ -13,7 +13,22 @@
 local M = {}
 
 local ADB = os.getenv("ADB") or "adb"
-M.host = os.getenv("LITE_TV_HOST") or "192.168.1.110:5555"
+-- 电视地址：**本机 IP 前三段 + .110**（adb wifi 5555），每次现拼（见 lanip.lua）。
+-- 不要写死 "192.168.1.110:5555"：路由重启换网段就全废，而电视也是 DHCP。
+-- LITE_TV_HOST 整串覆盖（含端口，跨网段调试用）；LITE_TV_LAST 只换末段。
+local function li()
+    local src = ((debug.getinfo(1, "S") or {}).source or ""):gsub("^@", "")
+    local dir = src:match("^(.*)/[^/]+$") or "helper/lib"
+    local f = loadfile(dir .. "/lanip.lua")
+    if not f then return nil end
+    local ok, mod = pcall(f)
+    return ok and mod or nil
+end
+local lanip = li()
+M.TV_LAST = tonumber(os.getenv("LITE_TV_LAST") or 110)
+M.host = os.getenv("LITE_TV_HOST")
+    or (lanip and lanip.host(M.TV_LAST) and (lanip.host(M.TV_LAST) .. ":5555"))
+    or "192.168.1.110:5555"
 M.want_port = tonumber(os.getenv("LITE_TV_HDMI") or 2)
 
 local function q(s)
