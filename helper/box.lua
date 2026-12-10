@@ -267,6 +267,71 @@ ACTIONS.select = function(B, args)
     return "已选中 " .. name .. "（再 nav.ok 才是打开）"
 end
 
+-- ── 遥控三件套 + 打开桌面第 n 个 app ────────────────────────────────────────
+-- 语义细节全在 helper/lib/box.lua:home/move/ok/open_app 上方的注释里（HOME 会收掉
+-- 前台 app、RIGHT 不跨行、OK 可能打开目录）。这里只负责把 brief 回读变成人话。
+
+local function fmt_brief(b)
+    if not b then return nil end
+    local kind = (b.sel_kind == "dir" and " [目录]") or (b.sel_kind and (" [" .. b.sel_kind .. "]")) or ""
+    return string.format("%s（%s 项，光标第 %s，%s 列）光标：%s%s",
+        tostring(b.dir or "?"), tostring(b.count or "?"), tostring(b.selected or b.pos or "?"),
+        tostring(b.cols or "?"), tostring(b.sel or "?"), kind)
+end
+
+ACTIONS.home = function(B, args)
+    local r, err = B.home(args.timeout or 10)
+    if not r then return err end
+    local head = "已按 HOME 回桌面首页"
+    if r.stopped then head = head .. "（顺带收掉了占屏的外部 app）" end
+    local b, berr = B.brief()
+    if not b then return head .. "；但回读状态失败：" .. tostring(berr) end
+    return head .. "\n" .. fmt_brief(b)
+end
+
+ACTIONS.move = function(B, args)
+    local dir = args.name or "right"
+    local r, err = B.move(dir, args.n or args.delta or 1)
+    if not r then return err end
+    local head = string.format("已发 %s ×%d（要 %d）", r.key, r.sent, r.asked)
+    if r.stuck then head = head .. "，中途到头（changed=false）不再空转" end
+    local b = B.brief()
+    if not b then return head .. "；回读状态失败（接着按可能已经在猜了）" end
+    return head .. "\n" .. fmt_brief(b)
+end
+
+ACTIONS.ok = function(B, args)
+    local _, err = B.ok(args.timeout or 10)
+    if err then return err end
+    local b = B.brief()
+    if not b then return "已按 OK；回读状态失败，开没开成得自己 shot 看" end
+    local out = "已按 OK\n" .. fmt_brief(b)
+    out = out .. string.format("\n前台 app：%s", tostring(b.app or "desktop"))
+    if b.file and b.file ~= b.sel then out = out .. "，在开 " .. tostring(b.file) end
+    return out
+end
+
+-- 打开桌面第 n 个 app（默认第 1 个）。判据不看「按没按」，看三个回读点：
+-- HOME 后光标回 1、挪完 selected==n、OK 后 app/目录真的变了。
+ACTIONS.app = function(B, args)
+    local r, err = B.open_app(args.n or args.idx or 1)
+    if not r then return err end
+    local out = string.format("桌面第 %d 项（共 %d 项）= %s%s：已按 OK",
+        r.n, r.count, tostring(r.name or "?"), (r.kind == "dir" and " [目录]") or "")
+    local a = r.after or {}
+    if r.entered then
+        out = out .. "\n进了目录：" .. tostring(r.entered)
+    elseif a.app and a.app ~= "desktop" then
+        out = out .. "\n前台 app：" .. tostring(a.app)
+        if a.file and a.file ~= a.sel then out = out .. "，在开 " .. tostring(a.file) end
+    else
+        out = out .. "\n前台还是 desktop（这一项可能只是文件/没起来，要确认就 shot）"
+        local fb = fmt_brief(a)
+        if fb then out = out .. "\n" .. fb end
+    end
+    return out
+end
+
 -- 截图 + 拉回本机，返回本地路径（图片可直接 read）
 -- 走 DRM plane（grabplane）截全屏，不依赖盒子上有 app 应答 socket。
 ACTIONS.shot = function(B, args, env)
@@ -480,6 +545,7 @@ local SCHEMA = {
     description = "盒子（x96src）遥控：state 看屏幕上是什么 / key 发键(nav.right,nav.ok…) / select 按名字选中 "
         .. "/ shot 截图拉回本机 / reader 阅读器按键 / book 阅读器正文(toc/text/read/goto) / "
         .. "browser 浏览器 CDP(pages/open/js/text/shot) / play 播放器控制 / movie 起片 / keybd 遥控守护 / "
+        .. "home 回桌面首页 / move 按左右键(跨行不换行) / ok 按 OK / app 打开桌面第 n 个 app / "
         .. "call 桌面 call 原语 / exec 逃生口。"
         .. "走盒子上现成的 automation socket 与已封装脚本（ssh 过去发一行收一行，luajit -e 带好 LUA_PATH），"
         .. "不用 xdotool 抓屏、不复刻协议。",
@@ -488,12 +554,13 @@ local SCHEMA = {
         properties = {
             action = {
                 type = "string",
-                enum = { "state", "full", "list", "key", "click", "select", "shot", "reader", "book",
-                    "browser", "play", "movie", "keybd", "call", "exec", "net" },
+                enum = { "state", "full", "list", "key", "click", "select", "home", "move", "ok", "app",
+                    "shot", "reader", "book", "browser", "play", "movie", "keybd", "call", "exec", "net" },
                 description = "要执行的动作（默认 state）",
             },
             name = { type = "string",
                 description = "key: 键名；select: 条目名（与 list 里 select.* 一致）；"
+                    .. "move: left/right（也认 up/down），默认 right；"
                     .. "keybd key: evdev 键名 RIGHT/LEFT/UP/DOWN/OK/ENTER/BACK/MENU…（nav.ok 这类别名也认）" },
             id = { type = "string", description = "click: action id，如 select.星际穿越 / nav.ok；keybd focus: app 名" },
             cmd = { type = "string",
@@ -506,7 +573,8 @@ local SCHEMA = {
             js = { type = "string", description = "browser js: JS 表达式（如 document.title）；browser text: 可覆盖取正文表达式" },
             fn = { type = "string", description = "reader call / call: 函数名" },
             args = { type = "object", description = "reader call / call: 参数对象" },
-            n = { type = "number", description = "book read/next: 页数，默认 1" },
+            n = { type = "number",
+                description = "book read/next: 页数，默认 1；move: 按几次，默认 1；app: 第几个 app（同 idx）" },
             page = { type = "number", description = "book open/goto/goto-chapter: 页码（从 1 起）" },
             chapter = { type = "number", description = "book goto-chapter: 第几章" },
             idx = { type = "number", description = "book toc.select/toc.activate/settings.adjust: 条目序号" },

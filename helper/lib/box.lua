@@ -269,6 +269,103 @@ function M.keybd(tbl, timeout)
     return M.json(M.KEYBD, tbl, timeout or 8)
 end
 
+-- ── 遥控三件套（home / left-right / ok）+ 打开桌面第 n 个 app ────────────────
+-- 为什么要包成函数而不是让调用方自己拼 `cmd=key`：这三步在盒子上的语义都不字面，
+-- 每一条都是踩出来的（/opt/desktop/main.lua、ui/grid.lua）：
+--   HOME 不是「光标回第一项」：它先收掉前台外部 app（播放器/阅读器/浏览器/微信），
+--        再回 cfg.home_dir —— 只有在桌面首页时才退化成 sel=1（main.lua:324 go_home）。
+--        所以「在任何 app 里按 HOME 都回得到桌面」是靠 busy 分支实现的，
+--        别指望 LEFT/RIGHT：busy 期间只有 HOME/BACK 放行，其余一律回 busy。
+--   LEFT/RIGHT 是 sel±1 且**跨行不换行**（grid.lua:88 g:move），网格有 cols 列
+--        （brief 会报 cols），所以「第 n 个」= HOME 之后 RIGHT 按 n-1 次；
+--        UP/DOWN 是 sel±cols，越过末行会被夹到同列最后一行，不能拿来算 n。
+--   OK 打开的可能是 app、也可能是目录（直接进去）——只有回读 brief 才知道发生了什么。
+function M.brief(timeout)
+    local r, err = M.desktop({ cmd = "brief" }, timeout or 8)
+    if not r then return nil, "桌面没应答：" .. tostring(err) end
+    if r.ok == false then return nil, "桌面拒绝：" .. tostring(r.error) end
+    return r
+end
+
+-- 回桌面首页（外部 app 占屏也管用：桌面会先收掉它）
+function M.home(timeout)
+    local r, err = M.desktop({ cmd = "key", name = "HOME" }, timeout or 10)
+    if not r then return nil, "HOME 发不出去：" .. tostring(err) end
+    if r.ok == false then return nil, "HOME 被拒：" .. tostring(r.error) end
+    return r
+end
+
+M.MOVE_KEY = { left = "LEFT", right = "RIGHT", up = "UP", down = "DOWN" }
+
+-- 按 n 次方向键；`changed == false` 说明已经到头（sel 没动），就别空转剩下的次数
+function M.move(dir, n)
+    local key = M.MOVE_KEY[tostring(dir or ""):lower()]
+    if not key then
+        return nil, "方向只认 left/right/up/down（给的是 " .. tostring(dir) .. "）"
+    end
+    n = math.max(1, math.floor(tonumber(n) or 1))
+    local sent, stuck = 0, false
+    for i = 1, n do
+        local r, err = M.desktop({ cmd = "key", name = key }, 8)
+        if not r then return nil, string.format("%s 第 %d 次发键失败：%s", key, i, tostring(err)) end
+        if r.ok == false then return nil, string.format("%s 被拒：%s", key, tostring(r.error)) end
+        sent = sent + 1
+        if r.changed == false then stuck = true; break end
+    end
+    return { ok = true, key = key, sent = sent, asked = n, stuck = stuck }
+end
+
+-- 按 OK（打开光标那一条）
+function M.ok(timeout)
+    local r, err = M.desktop({ cmd = "key", name = "OK" }, timeout or 10)
+    if not r then return nil, "OK 发不出去：" .. tostring(err) end
+    if r.ok == false then return nil, "OK 被拒：" .. tostring(r.error) end
+    return r
+end
+
+-- 打开桌面第 n 个图标：HOME（收掉前台 app → 首页 → sel=1）→ RIGHT×(n-1) → OK。
+-- 每步都回读 brief 核对，不赌「按了就成」：
+--   ① HOME 之后把光标用 LEFT×count 压到 1（go_home 本来就会 g:home，这里只是不依赖它）；
+--   ② 挪完 selected 必须 == n，不等就不按 OK（数目不够/被夹住时盲按会打开错的东西）；
+--   ③ OK 之后回读 brief，把「实际打开了什么」写进结果（app / 进了哪个目录 / 在开哪个文件）。
+-- 返回 {n, name, kind, before, after, count}
+function M.open_app(n)
+    n = math.floor(tonumber(n) or 0)
+    if n < 1 then return nil, "第 n 个 app 的 n 要从 1 起（给的是 " .. tostring(n) .. "）" end
+    local _, herr = M.home()
+    if herr then return nil, herr end
+    local b, berr = M.brief()
+    if not b then return nil, berr end
+    local count = tonumber(b.count) or 0
+    if count == 0 then return nil, "桌面首页是空的（dir=" .. tostring(b.dir) .. "）" end
+    if n > count then
+        return nil, string.format("桌面首页只有 %d 项，没有第 %d 个（dir=%s）", count, n, tostring(b.dir))
+    end
+    -- 压到第一项：到不了头就走满 count 次，省一次分支
+    local _, lerr = M.move("left", count)
+    if lerr then return nil, lerr end
+    if n > 1 then
+        local _, rerr = M.move("right", n - 1)
+        if rerr then return nil, rerr end
+    end
+    local sel, serr = M.brief()
+    if not sel then return nil, serr end
+    local pos = tonumber(sel.selected or sel.pos) or 0
+    if pos ~= n then
+        return nil, string.format("光标停在第 %d 项（要第 %d 项，共 %d 项，cols=%s）——没按 OK，免得打开错的东西",
+            pos, n, count, tostring(sel.cols or "?"))
+    end
+    local _, oerr = M.ok()
+    if oerr then return nil, oerr end
+    local after = M.brief() or {}
+    return {
+        n = n, count = count, dir = sel.dir,
+        name = sel.sel, kind = sel.sel_kind, cols = sel.cols,
+        after = after, app = after.app, file = after.file,
+        entered = (after.dir and sel.dir and after.dir ~= sel.dir) and after.dir or nil,
+    }
+end
+
 -- scp 拉回一个盒子上的文件（截图/PDF 都走这条）
 -- 本地父目录不存在时 scp 会静默什么都不写，所以先 mkdir -p（踩过：out=/tmp/boxt/bb.png 静默失败）
 function M.pull(remote, local_path)
