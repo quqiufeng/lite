@@ -483,12 +483,15 @@ function M:schemas()
             ["function"] = {
                 name = "ocr",
                 description = "OCR an image (Chinese/English, PP-OCRv4). "
-                    .. "Path may be in the workspace or temp dirs; set boxes=true for coordinates.",
+                    .. "Path may be in the workspace or temp dirs; set boxes=true for coordinates. "
+                    .. "Output keeps line breaks and puts side-by-side panels (screenshots, "
+                    .. "two-column pages) in reading order; layout=false forces one space-joined line.",
                 parameters = {
                     type = "object",
                     properties = {
                         path = { type = "string" },
                         boxes = { type = "boolean" },
+                        layout = { type = "boolean" },
                     },
                     required = { "path" },
                 },
@@ -1182,7 +1185,7 @@ function M:read(path, offset, limit)
     return read_text(abs, offset, limit)
 end
 
-function M:ocr(path, boxes)
+function M:ocr(path, boxes, layout)
     local abs, err = self:resolve(path)
     if not abs then
         abs = self:_resolve_external_image(path)
@@ -1199,7 +1202,7 @@ function M:ocr(path, boxes)
     local ready, rerr = self.ocr_module.ready()
     if not ready then return "error: OCR unavailable: " .. tostring(rerr) end
 
-    local text, list, terr = self.ocr_module.text(abs)
+    local text, list, terr = self.ocr_module.text(abs, { layout = layout })
     if terr then return "error: OCR failed: " .. tostring(terr) end
     if boxes then
         return text .. "\n\n" .. cjson.encode(list or {})
@@ -2264,7 +2267,7 @@ function M:execute(name, args)
             if args.path == nil then return "error: read needs path or paths" end
             return self:read(args.path, args.offset, args.limit)
         elseif name == "ocr" then
-            return self:ocr(args.path, args.boxes)
+            return self:ocr(args.path, args.boxes, args.layout)
         elseif name == "resize" then
             return self:resize(args.path, args.width, args.height, args.output, args.force)
         elseif name == "native" then

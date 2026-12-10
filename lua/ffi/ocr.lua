@@ -509,20 +509,208 @@ function M.run(path)
     return decode(raw)
 end
 
-function M.text(path)
-    local boxes, err = M.run(path)
-    if err then return "", {}, err end
+-- 按 y 再按 x 排：单栏文档的阅读顺序，也是 M.text 的默认行为（老调用方式）。
+-- y 差 ≤6px 视为同一行——原先这里写死 6，多栏/大字号图会错行，故改成按行高算。
+local function sort_rows(boxes, tol)
+    tol = tol or 6
     table.sort(boxes, function(a, b)
         local ay, by = tonumber(a.y) or 0, tonumber(b.y) or 0
-        if math.abs(ay - by) > 6 then return ay < by end
+        if math.abs(ay - by) > tol then return ay < by end
         return (tonumber(a.x) or 0) < (tonumber(b.x) or 0)
     end)
-    local parts = {}
+end
+
+local function median(list)
+    if #list == 0 then return 0 end
+    local t = {}
+    for i = 1, #list do t[i] = list[i] end
+    table.sort(t)
+    local n = #t
+    if n % 2 == 1 then return t[(n + 1) / 2] end
+    return (t[n / 2] + t[n / 2 + 1]) / 2
+end
+
+-- 把盒子归成「行」，行内按 x 排。行高容差取 0.5 倍中位行高，
+-- 比写死 6px 稳：小字截图（微信）和 100px 大标题都能对上。
+local function group_rows(boxes)
+    local hs = {}
     for _, b in ipairs(boxes) do
-        local t = tostring(b.text or "")
-        if t ~= "" then parts[#parts + 1] = t end
+        local h = tonumber(b.h) or 0
+        if h > 0 then hs[#hs + 1] = h end
     end
-    return table.concat(parts, " "), boxes
+    local hmed = median(hs)
+    if hmed <= 0 then hmed = 16 end
+    local tol = math.max(4, hmed * 0.5)
+    sort_rows(boxes, tol)
+    local rows, cur, cury = {}, nil, nil
+    for _, b in ipairs(boxes) do
+        local by = tonumber(b.y) or 0
+        local bh = tonumber(b.h) or hmed
+        -- 行内判据用「垂直中心距」：同一行的盒子高矮不一，比 y 更稳
+        local cy = by + bh / 2
+        if cur and math.abs(cy - cury) <= tol then
+            cur[#cur + 1] = b
+        else
+            cur = { b }; cury = cy
+            rows[#rows + 1] = cur
+        end
+    end
+    for _, r in ipairs(rows) do
+        if #r > 1 then
+            table.sort(r, function(a, b) return (tonumber(a.x) or 0) < (tonumber(b.x) or 0) end)
+        end
+    end
+    return rows, hmed
+end
+
+-- 相邻两块之间要不要空格：中文与中文直接连（OCR 按字/词切盒，硬加空格会把
+-- 「明月关塞依旧」拆成「明月 关塞 依旧」），任一侧是 ASCII 才补一个空格。
+local function need_space(left, right)
+    local l = left:sub(-1)
+    local r = right:sub(1, 1)
+    if l == "" or r == "" then return false end
+    local function wide(c)
+        local b = c:byte()
+        return b and b >= 0xE0  -- 三字节以上：CJK/全角标点
+    end
+    if wide(l) or wide(r) then return false end
+    return true
+end
+
+local function join_row(row, acc)
+    for _, b in ipairs(row) do
+        local t = tostring(b.text or "")
+        if t ~= "" then
+            if acc[#acc] and need_space(acc[#acc], t) then acc[#acc] = acc[#acc] .. " " .. t
+            elseif acc[#acc] then acc[#acc] = acc[#acc] .. t
+            else acc[#acc + 1] = t end
+        end
+    end
+end
+
+-- 分栏：把所有盒子按 x0 扫一遍，维护「已覆盖到的最右端」；下一块的 x0 比它
+-- 远出 gap 阈值就切一列。横跨多栏的盒子（通栏标题/整行表格）会把 running max
+-- 顶到右边，于是不切——正是想要的：单栏文档、通栏元素都退化成不切。
+local function split_columns(boxes, hmed)
+    local gap = math.max(3 * hmed, hmed + 40)
+    local idx = {}
+    for i = 1, #boxes do idx[i] = i end
+    table.sort(idx, function(a, b) return (tonumber(boxes[a].x) or 0) < (tonumber(boxes[b].x) or 0) end)
+    local cuts, reach = {}, nil
+    for _, i in ipairs(idx) do
+        local b = boxes[i]
+        local x0 = tonumber(b.x) or 0
+        local x1 = x0 + (tonumber(b.w) or 0)
+        if reach and x0 - reach > gap then cuts[#cuts + 1] = (reach + x0) / 2 end
+        if not reach or x1 > reach then reach = x1 end
+    end
+    if #cuts == 0 or #cuts > 3 then return nil end     -- 4 栏以上不猜，免得把表格切碎
+    local cols, order = {}, {}
+    for c = 1, #cuts + 2 do order[c] = {}; cols[c] = order[c] end
+    for _, b in ipairs(boxes) do
+        local cx = (tonumber(b.x) or 0) + (tonumber(b.w) or 0) / 2
+        local k = 1
+        while k <= #cuts and cx > cuts[k] do k = k + 1 end
+        cols[k][#cols[k] + 1] = b
+    end
+    -- 每栏都得有实质内容才算真分栏。两个条件必须同时满足，否则会被右对齐的
+    -- 页脚页码（2 个框、挤在最后一行）骗出一栏：
+    --   1) 计数 ≥ max(2, 10%)：小图样本只有 5 个框时也要能认出 3+2 的栏
+    --   2) 垂直跨度 ≥ 全图 25%，或计数 ≥ 3：页码那种贴底的窄条跨度不到 5%
+    local floor = math.max(2, #boxes * 0.10)
+    local ymin, ymax = math.huge, -math.huge
+    for _, b in ipairs(boxes) do
+        local y0 = tonumber(b.y) or 0
+        local y1 = y0 + (tonumber(b.h) or 0)
+        if y0 < ymin then ymin = y0 end
+        if y1 > ymax then ymax = y1 end
+    end
+    local span = math.max(1, ymax - ymin)
+    local kept = {}
+    for _, c in ipairs(cols) do
+        local c0, c1 = math.huge, -math.huge
+        for _, b in ipairs(c) do
+            local y0 = tonumber(b.y) or 0
+            local y1 = y0 + (tonumber(b.h) or 0)
+            if y0 < c0 then c0 = y0 end
+            if y1 > c1 then c1 = y1 end
+        end
+        local tall = #c >= 3 or (c1 - c0) >= span * 0.25
+        if #c >= floor and tall then kept[#kept + 1] = c end
+    end
+    if #kept < 2 then return nil end
+    return kept
+end
+
+-- 版式重建：分栏 → 栏内分行 → 行间 \n、栏间空行。layout=false 走老的单行空格拼接。
+function M.text(path, opts)
+    if opts == true then opts = { layout = true } end
+    opts = opts or {}
+    local boxes, err = M.run(path)
+    if err then return "", {}, err end
+
+    if opts.layout == false or opts.single then
+        sort_rows(boxes)
+        local parts = {}
+        for _, b in ipairs(boxes) do
+            local t = tostring(b.text or "")
+            if t ~= "" then parts[#parts + 1] = t end
+        end
+        return table.concat(parts, " "), boxes
+    end
+
+    local rows, hmed = group_rows(boxes)
+    local cols = split_columns(boxes, hmed)
+
+    local out = {}
+    local function emit_col(list)
+        local crows = group_rows(list)
+        local lines, prev_cy = {}, nil
+        -- 段落判据不能只看行高：行距宽松的排版里行高 30px、行距 60px，
+        -- 用 1.6×行高 = 48px 会把**每一行**都判成新段落，输出全是空行。
+        -- 先量本图真实的相邻行距中位数，把它作为基准放大 1.8 倍再比。
+        local gaps = {}
+        local last_cy
+        for _, row in ipairs(crows) do
+            local b = row[1]
+            local cy = (tonumber(b.y) or 0) + (tonumber(b.h) or hmed) / 2
+            if last_cy then gaps[#gaps + 1] = cy - last_cy end
+            last_cy = cy
+        end
+        local gmed = median(gaps)
+        local para = math.max(hmed * 1.6, gmed * 1.8)
+        for _, row in ipairs(crows) do
+            local acc = {}
+            join_row(row, acc)
+            local line = table.concat(acc)
+            if line ~= "" then
+                local b = row[1]
+                local cy = (tonumber(b.y) or 0) + (tonumber(b.h) or hmed) / 2
+                -- 间距明显大于常规行距 = 段落/消息气泡切换，空一行
+                if prev_cy and (cy - prev_cy) > para then lines[#lines + 1] = "" end
+                lines[#lines + 1] = line
+                prev_cy = cy
+            end
+        end
+        return table.concat(lines, "\n")
+    end
+
+    if cols then
+        for i, c in ipairs(cols) do
+            local t = emit_col(c)
+            if t ~= "" then
+                if #out > 0 then out[#out + 1] = "" end
+                out[#out + 1] = t
+            end
+        end
+    else
+        local t = emit_col(boxes)
+        if t ~= "" then out[1] = t end
+    end
+    local text = table.concat(out, "\n")
+    -- 坐标系仍按老的 y→x 顺序返回，boxes 的语义不变（调用方拿它算 cx/cy）
+    sort_rows(boxes)
+    return text, boxes
 end
 
 return M
