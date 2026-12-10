@@ -63,6 +63,14 @@ local function first_file(paths)
     return nil
 end
 
+-- 盒子（arm64）上只借**模型**，不借 .so：实现是本仓库 helper/ocrsrc/ocr_simple.c
+-- 交叉编出来的那个 lib/libocr_simple.so（package.sh 的 `libocr_simple` 目标随包发），
+-- 模型摆不进包（15MB×3）就借桌面套件的 /opt/desktop/models。理由：别人的 .so 版本
+-- 跟我们的 ORT/头文件对不上就会 SIGILL，而且盒子一升级桌面套件我们就瞎；同一份
+-- 源码自己编，「发现库 → 发现模型」两件事各自独立，谁挪了都只影响自己那一半。
+-- LIBDIR 仍用来找「库的邻居」模型（导出 tar 解到 /home/x/lite 这种非标准位置）。
+local DESKTOP = env("LITE_OCR_DESKTOP") or "/opt/desktop"
+
 local LIB = env("LITE_OCR_LIB") or first_file(under({
     "/lib/libocr_simple.so",
     "/third_party/ocr/lib/libocr_simple.so",
@@ -72,6 +80,8 @@ if not LIB then
     LIB = first_file({ "/usr/lib/libocr_simple.so", "/usr/local/lib/libocr_simple.so" })
 end
 
+local LIBDIR = LIB and LIB:match("^(.*)/[^/]+$") or nil
+
 local MODELS = env("LITE_OCR_MODELS")
 if MODELS then
     -- 环境变量是目录，人写的时候几乎不会带尾斜杠（`/data/models/ocr`），
@@ -80,22 +90,39 @@ if MODELS then
     -- 全缺、插件里的 OCR 静默返回空（微信搜索退化成 blind 盲点）。统一归一化。
     MODELS = MODELS:gsub("/+$", "") .. "/"
 else
-    local _cand = under({
-        "/models/ocr/ch_PP-OCRv4_det_infer.onnx",
-        "/third_party/ocr/models/ocr/ch_PP-OCRv4_det_infer.onnx",
-    })
-    -- 模型 15MB 不进 git：本机摆 /data/models/ocr，盒子摆 ~/models/ocr。
-    -- 只查 $LITE_ROOT/models 下面的话，安装版永远报 "models not found"，
-    -- 而 ocrd.c 那边早有同样的自动目录 —— 两边候选必须对齐（123 上实测）。
+    -- 候选按**目录**排（挑第一个真有 det 模型的），顺序即优先级：
+    --   1) 仓库/安装树：<root>/models/ocr、<root>/third_party/ocr/models/ocr
+    --   2) 安装版家目录 / 用户 $HOME：模型 15MB 不进 git，常摆 $HOME/models/ocr
+    --      （只查 $LITE_ROOT 下面的话安装版永远报 models not found —— 123 上实测过）
+    --   3) /data/models/ocr：开发机惯例
+    --   4) lib 的邻居：谁给的 lib 就看它同级/上一级的 models
+    --   5) /opt/desktop/models：arm64 盒子桌面套件布局
+    local dirs, seen = {}, {}
+    local function add(d)
+        d = d and d:gsub("/+$", "")
+        if d and d ~= "" and not seen[d] then seen[d] = true; dirs[#dirs + 1] = d end
+    end
+    for _, base in ipairs(ROOTS) do
+        add(base .. "/models/ocr")
+        add(base .. "/third_party/ocr/models/ocr")
+    end
     local _home = (os.getenv("HOME") or ""):gsub("/+$", "")
     local _lite = (os.getenv("LITE_HOME") or (_home ~= "" and (_home .. "/.local/share/lite") or "")):gsub("/+$", "")
-    for _, d in ipairs({ _lite ~= "" and (_lite .. "/models/ocr") or "",
-                         _home ~= "" and (_home .. "/models/ocr") or "",
-                         "/data/models/ocr" }) do
-        if d ~= "" then _cand[#_cand + 1] = d .. "/ch_PP-OCRv4_det_infer.onnx" end
+    add(_lite ~= "" and (_lite .. "/models/ocr") or "")
+    add(_home ~= "" and (_home .. "/models/ocr") or "")
+    add("/data/models/ocr")
+    if LIBDIR then
+        local up = LIBDIR:match("^(.*)/[^/]+$")
+        add(LIBDIR .. "/models")
+        add(LIBDIR .. "/models/ocr")
+        add(up and (up .. "/models"))
+        add(up and (up .. "/models/ocr"))
     end
-    MODELS = first_file(_cand)
-    if MODELS then MODELS = MODELS:match("^(.*)/[^/]+$") .. "/" end
+    add(DESKTOP .. "/models")
+    for _, d in ipairs(dirs) do
+        local f = io.open(d .. "/ch_PP-OCRv4_det_infer.onnx", "rb")
+        if f then f:close(); MODELS = d .. "/"; break end
+    end
 end
 
 local ORT_CANDIDATES = { env("LITE_ORT") or "" }
@@ -110,6 +137,13 @@ for _, p in ipairs(under({
     "/third_party/ocr/lib/libonnxruntime.so.1",
 })) do
     ORT_CANDIDATES[#ORT_CANDIDATES + 1] = p
+end
+-- 邻居优先：lib 在哪就先试它隔壁的 ORT（同一份源码编出来的配套版本）。
+-- /opt/desktop/lib 那份**不列**：那是盒子桌面套件的私人 ORT，我们自己的
+-- libocr_simple.so 走 rpath $ORIGIN:$ORIGIN/sherpa，随包发的那份就在 lib/sherpa。
+if LIBDIR then
+    ORT_CANDIDATES[#ORT_CANDIDATES + 1] = LIBDIR .. "/libonnxruntime.so.1"
+    ORT_CANDIDATES[#ORT_CANDIDATES + 1] = LIBDIR .. "/libonnxruntime.so"
 end
 ORT_CANDIDATES[#ORT_CANDIDATES + 1] = "/usr/local/lib/libonnxruntime.so.1"
 ORT_CANDIDATES[#ORT_CANDIDATES + 1] = "/usr/lib/libonnxruntime.so.1"
@@ -218,12 +252,25 @@ local function with_output_filtered(fn)
     return unpack(results)
 end
 
+-- 探针：解析出来的三个路径到底落在哪（盒子/开发机布局差异全靠它一眼看穿，
+-- 报「models not found」时先看这里，别猜）。
+function M.paths()
+    return { lib = LIB, libdir = LIBDIR, models = MODELS, desktop = DESKTOP,
+             ort = (function() for _, p in ipairs(ORT_CANDIDATES) do
+                 if p and p ~= "" then
+                     local f = io.open(p, "rb")
+                     if f then f:close(); return p end
+                 end
+             end end)() }
+end
+
 -- 只验证「动态库能不能加载」：ORT 已链接、libocr_simple 的版本符号能解析。
 -- 不碰模型文件 —— 否则 dist 不带模型时，ort_link.sh 会把链接误判为失败。
 -- 返回 true / false, err。
 function M.loadable()
     if lib then return true end
-    if not LIB then return false, "libocr_simple.so not found (set LITE_OCR_LIB)" end
+    if not LIB then return false, "libocr_simple.so not found (searched <root>/lib, "
+        .. "/usr/lib, /usr/local/lib; set LITE_OCR_LIB)" end
     load_ort()
     pin(LIB)
     local ok, h = pcall(ffi.load, LIB)
@@ -240,7 +287,8 @@ function M.ready()
     tried = true
 
     if not LIB then
-        load_err = "libocr_simple.so not found (set LITE_OCR_LIB)"
+        load_err = "libocr_simple.so not found (searched <root>/lib, /usr/lib, "
+            .. "/usr/local/lib; set LITE_OCR_LIB)"
         return false, load_err
     end
     if not MODELS then
@@ -379,6 +427,44 @@ function M.raw(path)
     return s
 end
 
+-- 兜底路径拿到的 text 是**原始字节**：\" \\ \u00xx 都还没还原（正常走 cjson 时它已解好）。
+-- 单趟扫描，别用两趟 gsub —— 文本里真有一对反斜杠（`\\u0041`）时，先解 \u 会把第二个
+-- 反斜杠当转义符，吐出 `\A`。盒子 /opt/desktop/bin/wx-ocr.lua 也是为这条路写 unescape 的，
+-- 参数顺序照抄、实现按单趟重写。
+local function utf8_char(cp)
+    if cp < 0x80 then return string.char(cp) end
+    if cp < 0x800 then
+        return string.char(0xC0 + math.floor(cp / 0x40), 0x80 + cp % 0x40)
+    end
+    return string.char(0xE0 + math.floor(cp / 0x1000),
+        0x80 + math.floor(cp / 0x40) % 0x40, 0x80 + cp % 0x40)
+end
+
+local function unescape(s)
+    if not s:find("\\", 1, true) then return s end
+    local out, i, n = {}, 1, #s
+    while i <= n do
+        local c = s:sub(i, i)
+        local d = s:sub(i + 1, i + 1)
+        if c == "\\" and d ~= "" then
+            local cp
+            if d == "u" then
+                local hex = s:sub(i + 2, i + 5)
+                cp = hex:match("^%x%x%x%x$") and tonumber(hex, 16)
+            end
+            if cp then
+                out[#out + 1] = utf8_char(cp); i = i + 6
+            elseif d == "n" then out[#out + 1] = "\n"; i = i + 2
+            elseif d == "t" then out[#out + 1] = "\t"; i = i + 2
+            elseif d == "r" then out[#out + 1] = "\r"; i = i + 2
+            else out[#out + 1] = d; i = i + 2 end
+        else
+            out[#out + 1] = c; i = i + 1
+        end
+    end
+    return table.concat(out)
+end
+
 -- libocr 把识别文本原样拼进 JSON，文本里的裸引号（如 `*"`）会让整串非法。
 -- cjson 失败时按对象逐个捞回：每块的前缀固定是 `{"x":N,"y":N,"w":N,"h":N,"text":"`，
 -- 块尾是 `"}`，块间以 `,{"x":` 分隔。
@@ -395,7 +481,7 @@ local function salvage(s)
         if text then
             out[#out + 1] = {
                 x = tonumber(x), y = tonumber(y),
-                w = tonumber(w), h = tonumber(h), text = text,
+                w = tonumber(w), h = tonumber(h), text = unescape(text),
             }
         end
         if not nxt then break end

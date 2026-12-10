@@ -2386,6 +2386,24 @@ do
     check(boxes[2] and boxes[2].text:find('"', 1, true) ~= nil, "ocr parse keeps quote inside text")
     check(boxes[4] and boxes[4].text == "月江" and boxes[4].w == 111, "ocr parse keeps trailing box")
     check(#OCR.parse('[{"x":1,"y":2,"w":3,"h":4,"text":"ok"}]') == 1, "ocr parse plain json")
+    -- 兜底路径要还原 JSON 转义：正常走 cjson 时它已解好，salvage 拿到的还是原始字节
+    local esc = OCR.parse('[{"x":1,"y":2,"w":3,"h":4,"text":"*" \\"q\\" \\u000a end"}]')
+    check(esc[1] and esc[1].text == '*" "q" \n end', "ocr salvage unescapes quote and \\u")
+    -- 文本里真有一对反斜杠时单趟扫描才对：`\\u0041` 是字面量，不是 `A`
+    local lit = OCR.parse('[{"x":1,"y":2,"w":3,"h":4,"text":"*" C:\\\\u0041"}]')
+    check(lit[1] and lit[1].text == '*" C:\\u0041', "ocr salvage keeps literal backslash-u")
+    -- 布局发现（开发机 third_party/ + /data/models，盒子 /opt/desktop/{lib,models}）：
+    -- 不加载 .so，只查 paths() 的自洽性 —— 找到的 lib 必须真存在，models 必须带尾斜杠。
+    local p = OCR.paths()
+    check(type(p) == "table" and type(p.desktop) == "string", "ocr paths shape")
+    if p.lib then
+        local f = io.open(p.lib, "rb")
+        check(f ~= nil, "ocr paths lib exists")
+        if f then f:close() end
+    end
+    if p.models then
+        check(p.models:sub(-1) == "/", "ocr paths models has trailing slash")
+    end
 end
 
 -- OCR (optional system PP-OCRv4)

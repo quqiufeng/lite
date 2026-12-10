@@ -228,12 +228,15 @@ system/schema 固定成本、解除 sticky 前沿，逐档减半直到这条请�
 | `LITE_SANDBOX` / `LITE_SANDBOX_NET` | — / 1 | bwrap bash 沙箱 / 沙箱内网络 |
 | `LITE_JOB_DIR` / `LITE_JOB_MAX` | `$TMPDIR/lite-jobs` / 3600 | `bash background=true` 的日志与退出码目录（两天前的自动清）/ 后台任务硬上限秒，超时 exit 124 |
 | `LITE_BASH_MAX` | 600 | 前台 `bash` 的 `timeout` 参数上限秒（默认 120，模型自己点名时长时夹到这个值，夹了会在结果里说出来） |
+| `LITE_LAN_IP` / `LITE_BOX_LAST` / `LITE_TV_LAST` | 自动 / 125 / 110 | 盒子与电视的地址是**现拼的**：本机网卡 IP 前三段 + 末段号（`helper/lib/lanip.lua`，排虚拟网卡）。换网段不用改任何东西；`LITE_LAN_IP` 直接指定本机地址 |
+| `LITE_BOX_HOST` / `LITE_BOX_USER` / `LITE_BOX_KEY` / `LITE_TV_HOST` | — / root / `~/.ssh/id_ed25519` / — | 整串覆盖：盒子 ssh 目标与登录参数（裸 IP 走不到 ssh config 别名里的 `User`/`IdentityFile`，所以显式带上）、电视 `ip:5555`。看当前拼成什么：`box{action="net"}` |
 | `LITE_PLUGINS` | 1 | `0` 关闭插件与 hook |
 | `LITE_DEBUG_LOG` | — | JSONL 调试日志 |
 | `LITE_SERVE_PORT` | 8765 | serve/attach 默认端口 |
 | `LITE_WAKE_SEC` / `LITE_WAKE_TASK` / `LITE_WAKE_TASK_FILE` / `LITE_WAKE_MAX` | — / — / `.lite/wake.md` / 0 | 定时唤醒 |
 | `LITE_DISPLAY` / `LITE_SHOT_DIR` | `:0` / 临时目录 | X11 截图目标显示 / 落盘目录 |
-| `LITE_OCR_LIB` / `LITE_OCR_MODELS` / `LITE_ORT` | `third_party/ocr/...` | OCR 库、模型、onnxruntime |
+| `LITE_OCR_LIB` / `LITE_OCR_MODELS` / `LITE_ORT` | `third_party/ocr/...` | OCR 库、模型、onnxruntime（都不给就自动找：`<root>/lib`、`/usr/lib`；模型再找 `<root>/models/ocr`、`$HOME/models/ocr`、`/data/models/ocr`、lib 的邻居、`/opt/desktop/models`） |
+| `LITE_OCR_DESKTOP` | `/opt/desktop` | arm64 盒子桌面套件根，**只借它的 `models/`**：`libocr_simple.so` 用仓库 `helper/ocrsrc/ocr_simple.c` 交叉编的那份随包发（`package.sh` 的 `libocr_simple` 目标），不碰盒子套件的 `.so` |
 | `LITE_VOICE_MIC` / `TAIL` / `MIN` / `CHUNK` / `GATE` / `AUTO_SEND` | `default` / 1.5 / 2 / 20 / -38 / 1 | 语音：设备、尾静音秒、最短、最长、静音门限 dB、转写完是否自动发 |
 | `SENSEVOICE_BIN` / `_MODEL` / `_LANG` / `_THREADS` | `/opt/SenseVoice.cpp/bin/sense-voice-main` / `/data/models/sense-voice-small-q4_k.gguf` / auto / 4 | ASR CLI 与权重（固定 CPU） |
 
