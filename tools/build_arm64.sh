@@ -37,6 +37,8 @@ usage() {
                          不想带就加 --no-ort
   --no-ort               打包时不带 libonnxruntime（目标机须自备，包小一半）
   --deploy HOST          打包后 scp + 远端 tools/install.sh 覆盖安装（会动目标机）
+                         装成功后**清掉安装包**（本机 dist/ 与目标机 /root/ 各一份，
+                         共约 85M），要留包排查或拷给别人加 LITE_KEEP_PACKAGE=1
   --lua-only             跳过编译与打包，只把本机 lua/ 和 helper/ 里的 *.lua 送到
                          --deploy 指定的机器（纯 Lua 改动这么走，省一次全量交叉编）
   -h, --help
@@ -77,6 +79,10 @@ while [ $# -gt 0 ]; do
         *) echo "build_arm64: 未知参数 $1" >&2; usage >&2; exit 2 ;;
     esac
 done
+
+# 部署成功后默认清安装包（本机 + 目标机各一份中间产物）。想留包排查/转发给别人
+# 就 LITE_KEEP_PACKAGE=1 —— 两端都认这一个开关，不另设参数。
+KEEP_PKG="${LITE_KEEP_PACKAGE:-0}"
 
 case "$ARCH" in
     arm64) DIST_ARCH=arm64; TRIPLE=aarch64-linux-gnu; WANT_MACHINE=183 ;;
@@ -349,11 +355,66 @@ if [ -n "$DEPLOY_HOST" ]; then
         rm -rf lite-linux-$DIST_ARCH
         tar xzf lite-linux-$DIST_ARCH.tar.gz
         ./lite-linux-$DIST_ARCH/tools/install.sh | grep -E 'installed:|units:'
-        ~/.local/bin/lite --version"
+        ~/.local/bin/lite --version
+        # 装完就删远端那两份中间产物（tar + 解开的树，合计约 85M）：盒子空间不是无限
+        # 的，每条 --deploy 都囤一份，几个月后 /root 全是旧包。
+        # 安全性前提：install.sh 是 cp -rL 拷进 ~/.local/share/lite，装完与解包目录
+        # 无关；唯一例外是 LITE_INSTALL_LINK_LUA=1 会把 lua/ 做成软链指回解包目录，
+        # 那种情况删了等于把已装好的 lite 弄废 —— 所以先认软链，认出来就留着并报出来。
+        if [ '$KEEP_PKG' = 1 ]; then
+            echo 'remote: 保留安装包（LITE_KEEP_PACKAGE=1）'
+        else
+            rkeep=0
+            for d in \"\$HOME/.local/share/lite/lua\" \"\$HOME/.local/share/lite/charts\"; do
+                [ -L \"\$d\" ] || continue
+                case \"\$(readlink -f \"\$d\")\" in
+                    /root/lite-linux-$DIST_ARCH/*)
+                        echo \"remote: [WARN] \$d 软链指向解包目录，跳过清理（删了已装 lua 就没了）\"
+                        rkeep=1 ;;
+                esac
+            done
+            if [ \"\$rkeep\" = 0 ]; then
+                rm -rf /root/lite-linux-$DIST_ARCH.tar.gz /root/lite-linux-$DIST_ARCH
+                echo 'remote: 已清理安装包（约 85M）'
+            fi
+        fi"
+    # ---- 本机侧清包 ----
+    # 只在 --deploy 成功走到这里才删：set -e 保证 scp/install/--version 全过；
+    # 部署失败脚本早退，包还在，正好用来排查。不带 --deploy 的 --package 一律不动
+    # （那种包是给人手动拷的，删了等于白编一次）。
+    if [ "$KEEP_PKG" = 1 ]; then
+        echo "build_arm64: 保留本机安装包（LITE_KEEP_PACKAGE=1）"
+    else
+        freed=0
+        # du -m 对目录是**每个子目录一行**，多行数字塞进 $(( )) 会算术语法错，
+        # 而 set -e 让错误行后的 rm 再也执行不到（实测：远端清了、本机 64M 树还在）。
+        # 所以一律 du -sm 取单行总计，且非数字（空/怪 locale）按 0 处理。
+        _mb() {
+            local n
+            n="$(du -sm "${1:?}" 2>/dev/null | cut -f1 | tr -cd '0-9')"
+            echo "${n:-0}"   # 空/怪 locale 兜 0：$((x + )) 是语法错，会带崩后面的 rm
+        }
+        if [ -f "$PKG" ]; then
+            freed=$((freed + $(_mb "$PKG")))
+            rm -f "$PKG"
+        fi
+        # 解开的树用与 $PKG 同一套命名（本脚本不 source tools/_arch.sh，
+        # 所以别借 LITE_DIST_NAME，那个变量这里是空的）。
+        pkgdir="$ROOT/dist/lite-linux-$DIST_ARCH"
+        if [ -d "$pkgdir" ]; then
+            freed=$((freed + $(_mb "$pkgdir")))
+            rm -rf "${pkgdir:?}"
+        fi
+        [ "$freed" -gt 0 ] && echo "build_arm64: 已清理本机安装包（约 ${freed}M）"
+        PKG=""   # 下面汇总别再把已删的路径报出来
+    fi
 fi
 
 echo "build_arm64: 完成。"
 echo "  .so       $BUILD_DIR"
 echo "  sysroot   $SYSROOT"
 if [ -f "$PKG" ]; then echo "  包        $PKG（$(du -h "$PKG" | cut -f1)）"; fi
+if [ -n "$DEPLOY_HOST" ] && [ "$KEEP_PKG" != 1 ]; then
+    echo "  包        （已清理；要留包下次加 LITE_KEEP_PACKAGE=1）"
+fi
 exit 0
