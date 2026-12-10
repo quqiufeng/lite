@@ -38,7 +38,9 @@ usage() {
   --no-ort               打包时不带 libonnxruntime（目标机须自备，包小一半）
   --deploy HOST          打包后 scp + 远端 tools/install.sh 覆盖安装（会动目标机）
                          装成功后**清掉安装包**（本机 dist/ 与目标机 /root/ 各一份，
-                         共约 85M），要留包排查或拷给别人加 LITE_KEEP_PACKAGE=1
+                         共约 85M），要留包排查或拷给别人加 LITE_KEEP_PACKAGE=1。
+                         HOST 不写 user@ 就按 root@（LITE_DEPLOY_USER 可改）：裸 IP
+                         不套 ssh config 别名块的 User，不补就报 scp: Connection closed
   --lua-only             跳过编译与打包，只把本机 lua/ 和 helper/ 里的 *.lua 送到
                          --deploy 指定的机器（纯 Lua 改动这么走，省一次全量交叉编）
   -h, --help
@@ -79,6 +81,19 @@ while [ $# -gt 0 ]; do
         *) echo "build_arm64: 未知参数 $1" >&2; usage >&2; exit 2 ;;
     esac
 done
+
+# --deploy 主机没写 user@ 就补 root@。**这不是洁癖**：ssh/scp 拿**裸 IP** 时不套用
+# ~/.ssh/config 里 `Host 125 x96x3 sm1` 那种别名块（那块的 User root 只在写 `125`
+# 时才生效），于是退回本机用户名 quqiufeng，目标机上没这账号 → sshd 立刻
+# `Connection closed by invalid user quqiufeng [preauth]`，scp 只报一句
+# `Connection closed`。看起来像 wifi 断流，实际一条路都没走通（2026-12-10 连踩两次，
+# 手动敲 root@ 就秒过，白排查了半天）。别名写法也一并补：显式 root@ 对两种都成立。
+if [ -n "$DEPLOY_HOST" ]; then
+    case "$DEPLOY_HOST" in
+        *@*) ;;
+        *) DEPLOY_HOST="${LITE_DEPLOY_USER:-root}@$DEPLOY_HOST" ;;
+    esac
+fi
 
 # 部署成功后默认清安装包（本机 + 目标机各一份中间产物）。想留包排查/转发给别人
 # 就 LITE_KEEP_PACKAGE=1 —— 两端都认这一个开关，不另设参数。
