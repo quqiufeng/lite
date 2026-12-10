@@ -279,6 +279,37 @@ local function fmt_brief(b)
         tostring(b.cols or "?"), tostring(b.sel or "?"), kind)
 end
 
+-- 屏幕归属那行：brief 说「桌面以为自己在哪」，这行说「屏幕实际归谁」。
+-- 两句话都可能为真而屏幕是黑的（外部 app 孤儿化攥着 master），所以只要
+-- 结果里涉及「按了键/开了 app」，就把这行附在末尾，别让人从假成功里猜。
+local function fmt_screen(s)
+    if not s then return "屏幕：读不到归属" end
+    if s.ok then
+        return string.format("屏幕：桌面持有（master=%s，桌面 dri=%d）",
+            tostring(s.master), tonumber(s.dri) or 0)
+    end
+    return "屏幕：**不在桌面手里** —— " .. tostring(s.why)
+        .. "（画面是冻住的；box{action=\"screen\", fix=true} 试着要回来，"
+        .. "不行就得 systemctl restart desktop，那会掐断画面，别替人做主）"
+end
+
+-- 屏幕归谁（异常就自愈一次）。fix=true 才动手；默认只报，不替人 restart 桌面。
+ACTIONS.screen = function(B, args)
+    if args.fix then
+        local r, err = B.fixscreen(args.timeout or 12)
+        if not r then return "要显示器失败：" .. tostring(err) end
+        if r.already then return fmt_screen(r.before) end
+        if r.fixed then return fmt_screen(r.after) .. "\n（view.restore 已把显示器要回来了）" end
+        return fmt_screen(r.after) .. "\n（view.restore 没要回来：桌面 yielded 已复位，只能 restart desktop）"
+    end
+    local s, err = B.screen(args.timeout or 8)
+    if not s then return "读不到屏幕归属：" .. tostring(err) end
+    return fmt_screen(s) .. string.format("\nmaster=%s desktop=%s dri=%d",
+        tostring(s.master), tostring(s.desktop), tonumber(s.dri) or 0)
+end
+
+-- HOME 之后必须回读屏幕归属：外部 app 孤儿化占着 master 时，桌面照样回
+-- {ok:true, dir=home:}，只报「已回桌面首页」就是假成功（2026-12-10 踩过）。
 ACTIONS.home = function(B, args)
     local r, err = B.home(args.timeout or 10)
     if not r then return err end
@@ -286,7 +317,7 @@ ACTIONS.home = function(B, args)
     if r.stopped then head = head .. "（顺带收掉了占屏的外部 app）" end
     local b, berr = B.brief()
     if not b then return head .. "；但回读状态失败：" .. tostring(berr) end
-    return head .. "\n" .. fmt_brief(b)
+    return head .. "\n" .. fmt_brief(b) .. "\n" .. fmt_screen(B.screen())
 end
 
 ACTIONS.move = function(B, args)
@@ -308,7 +339,7 @@ ACTIONS.ok = function(B, args)
     local out = "已按 OK\n" .. fmt_brief(b)
     out = out .. string.format("\n前台 app：%s", tostring(b.app or "desktop"))
     if b.file and b.file ~= b.sel then out = out .. "，在开 " .. tostring(b.file) end
-    return out
+    return out .. "\n" .. fmt_screen(B.screen())
 end
 
 -- 打开桌面第 n 个 app（默认第 1 个）。判据不看「按没按」，看三个回读点：
@@ -329,7 +360,7 @@ ACTIONS.app = function(B, args)
         local fb = fmt_brief(a)
         if fb then out = out .. "\n" .. fb end
     end
-    return out
+    return out .. "\n" .. fmt_screen(B.screen())
 end
 
 -- 截图 + 拉回本机，返回本地路径（图片可直接 read）
@@ -555,7 +586,8 @@ local SCHEMA = {
             action = {
                 type = "string",
                 enum = { "state", "full", "list", "key", "click", "select", "home", "move", "ok", "app",
-                    "shot", "reader", "book", "browser", "play", "movie", "keybd", "call", "exec", "net" },
+                    "shot", "reader", "book", "browser", "play", "movie", "keybd", "call", "exec", "net",
+                    "screen" },
                 description = "要执行的动作（默认 state）",
             },
             name = { type = "string",
@@ -587,6 +619,8 @@ local SCHEMA = {
                     .. "read 看图按像素面积计 token，原图一张等于十几张缩图的成本。" },
             app = { type = "string", description = "shot: 仅 grabplane 缺失时的退路才用（desktop/reader）；正常走 DRM plane 截全屏" },
             timeout = { type = "number", description = "远端超时秒（exec 默认 20，book 默认 60，browser 默认 30-45）" },
+            fix = { type = "boolean",
+                description = "screen: 只在屏幕不在桌面手里时，试一次 view.restore 把显示器要回来（不杀进程、不重启桌面）" },
             tv = { type = "boolean", description = "要不要顺手开 Sony 电视并切到 HDMI2（默认 false：盒子画面接的是 BenQ 显示器，不碰电视）" },
             no_tv_check = { type = "boolean", description = "兼容旧调用：等价于 tv=false，可省略" },
             tv_port = { type = "number", description = "tv=true 时切哪个 HDMI 口，默认 2" },

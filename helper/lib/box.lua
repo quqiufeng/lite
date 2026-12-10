@@ -287,6 +287,72 @@ function M.brief(timeout)
     return r
 end
 
+-- ── 屏幕归谁：brief 回得好 ≠ 屏幕在桌面手里 ────────────────────────────────
+-- 踩过（2026-12-10，实机）：桌面里点「俄罗斯方块」→ 按返回，launcher:stop 只
+-- group_kill 了 sh 包装进程（alive(67076) 判据），真正的 luajit(tetris) 掉成
+-- PPID=1 还攥着 DRM master；桌面 screen:resume() 抢不回 master，而
+-- restore_display 失败时已经把 yielded 复位成 false，再发 view.restore 就走
+-- 「already」分支直接早退。结果：屏幕冻在 tetris 最后一帧、桌面进程活着、屏幕上
+-- 什么都没有，而 cmd=brief 照样回 {ok:true, dir=home:, 9 项} —— 自动化口全员假
+-- 成功，只有内核知道真相。所以判「屏幕归谁」必须跑 shell，不能信 socket 应答：
+--   /sys/kernel/debug/dri/0/clients 里 master=y 那行 = 谁攥着主 plane
+--   /proc/<desktop>/fd 里的 dri 个数 = 桌面自己还持有输出没有
+-- 判据：master 空且桌面 dri>0，或 master 就是桌面自己 → 才算屏幕在桌面手里。
+-- （本插件有 exec 逃生口，但这条得包成函数：每次手写 awk/grep 才是幻觉来源。）
+function M.screen(timeout)
+    local cmd = 'm=$(awk \'NR>1 && $4=="y"{print $1" "$2}\' /sys/kernel/debug/dri/0/clients 2>/dev/null); '
+        .. 'd=$(systemctl show -p MainPID --value desktop 2>/dev/null); '
+        .. 'n=$(ls -l /proc/$d/fd 2>/dev/null | grep -c dri); '
+        .. 'echo "master=${m:-none}"; echo "desktop=${d:-0}"; echo "dri=${n:-0}"'
+    local out = tostring(ssh(cmd, nil, timeout or 8) or "")
+    if out == "" then return nil, "读不到屏幕归属（ssh 不通？）" end
+    local master, dpid, dri, got = "none", 0, 0, 0
+    for k, v in out:gmatch("(%w+)=([^\r\n]*)") do
+        if k == "master" then master, got = ((v ~= "" and v) or "none"), got + 1
+        elseif k == "desktop" then dpid, got = tonumber(v) or 0, got + 1
+        elseif k == "dri" then dri, got = tonumber(v) or 0, got + 1 end
+    end
+    -- 三行一个都没解析出来 = ssh 那层就挂了（权限/超时/主机不在），
+    -- 别拿默认值往下判：那会把「连不上」说成「屏幕没人持有」（2026-12-10 实测踩到）。
+    if got < 3 then
+        return nil, "拿不到屏幕归属（ssh 不通或输出异常）：" .. out:sub(1, 160):gsub("%s+$", "")
+    end
+    -- desktop 拿不到 MainPID：服务名不对或桌面真的没起，此时「谁持有 master」不是重点
+    if dpid == 0 then
+        return { master = master, desktop = 0, dri = dri, ok = false,
+            why = "desktop 服务没在跑（systemctl 拿不到 MainPID），屏幕不归桌面" }
+    end
+    local mcmd, mpid = master:match("^(%S+)%s+(%d+)$")
+    mpid = tonumber(mpid)
+    local s = { master = master, master_cmd = mcmd, master_pid = mpid,
+        desktop = dpid, dri = dri, ok = true }
+    if master == "none" then
+        if dri <= 0 then
+            s.ok = false
+            s.why = "master 空、桌面 dri=0：屏幕没人持有（桌面 yielded 卡住，画不出来）"
+        end
+    elseif mpid ~= dpid then
+        s.ok = false
+        s.why = string.format("master 被 %s(%s) 占着，桌面 dri=%d", tostring(mcmd), tostring(mpid), dri)
+    end
+    return s
+end
+
+-- 把显示器要回来：只走「问桌面要」（view.restore，幂等、不杀任何进程）。
+-- 要不回来时**不替你 restart desktop**——那会掐断正看的画面，得人点头，
+-- 或者调用方自己 box{action="exec", cmd="systemctl restart desktop"}。
+function M.fixscreen(timeout)
+    local before, berr = M.screen(timeout)
+    if not before then return nil, berr end
+    if before.ok then return { ok = true, already = true, before = before } end
+    M.desktop({ cmd = "click", id = "view.restore" }, timeout or 10)
+    local after = M.screen(timeout)
+    if after and after.ok then
+        return { ok = true, fixed = true, before = before, after = after }
+    end
+    return { ok = false, before = before, after = after or before }
+end
+
 -- 回桌面首页（外部 app 占屏也管用：桌面会先收掉它）
 function M.home(timeout)
     local r, err = M.desktop({ cmd = "key", name = "HOME" }, timeout or 10)
