@@ -111,9 +111,19 @@ local function shq(s)
 end
 
 -- ssh 登录参数：显式 user + key，裸 IP 与别名走同一条路（见上面 M.target 的注释）。
+--
+-- 为什么要 ControlMaster：一次 box 操作常常要 2~3 个 ssh（ensure_lua 探版本 +
+-- 发 socket 命令 [+ 回读 brief]），每次都要重新握手。实测到 125：裸 4 次 5.37s，
+-- 复用连接后同样 4 次 1.40s。握手 1.3s/次 在 TUI 里就是「按一下卡一秒」，
+-- 一次 state 冷启动 4s 全耗在握手上（不是盒子慢，也不是 socket 慢）。
+-- ControlPersist=120 让主连接闲置两分钟才断；socket 落 /tmp，多实例互不干扰
+-- （路径里带 host，125 与 123 各自一条）。
+M.cm_path = string.format("/tmp/lite-box-cm-%s.sock",
+    (tostring(M.host):gsub("[^%w_.-]", "_")))
 M.ssh_opts = string.format(
-    "-o BatchMode=yes -o ConnectTimeout=6 -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -i %s",
-    shq(M.key))
+    "-o BatchMode=yes -o ConnectTimeout=6 -o IdentitiesOnly=yes -o StrictHostKeyChecking=no"
+    .. " -o ControlMaster=auto -o ControlPath=%s -o ControlPersist=120 -i %s",
+    shq(M.cm_path), shq(M.key))
 
 -- 跑远端命令。stdin_data 走临时文件重定向（io.popen 不能同时喂 stdin 和读 stdout）。
 local function ssh(remote_cmd, stdin_data, timeout)
@@ -125,6 +135,11 @@ local function ssh(remote_cmd, stdin_data, timeout)
         f:write(stdin_data)
         f:close()
         redir = " < " .. shq(tf)
+    else
+        -- 显式掐断 stdin：io.popen 会把 lite 自己的 stdin 继承给 ssh/TUI 的终端，
+        -- ssh 就去抢键盘输入（严重时按键被吃掉、看着像卡死）。远端命令本来也不读
+        -- stdin，所以统一接 /dev/null，比加 `-n` 更稳（有 stdin_data 时那条路要重定向文件）。
+        redir = " < /dev/null"
     end
     local cmd = string.format("timeout %d ssh %s %s %s%s 2>&1",
         timeout, M.ssh_opts, shq(M.target), shq(remote_cmd), redir)
@@ -497,7 +512,7 @@ end
 function M.pull(remote, local_path)
     local dir = local_path:match("^(.*)/[^/]+$")
     if dir and dir ~= "" then os.execute("mkdir -p " .. shq(dir) .. " 2>/dev/null") end
-    local cmd = string.format("timeout 25 scp -q %s %s %s 2>&1",
+    local cmd = string.format("timeout 25 scp -q %s %s %s 2>&1 < /dev/null",
         M.ssh_opts, shq(M.target .. ":" .. remote), shq(local_path))
     local p = io.popen(cmd, "r")
     local out = p and p:read("*a") or ""
